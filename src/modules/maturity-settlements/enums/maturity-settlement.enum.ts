@@ -1,0 +1,13 @@
+export enum MaturityReviewStatus {
+  PENDING = 'PENDING',
+  REVIEW_REQUIRED = 'REVIEW_REQUIRED',
+  APPROVED = 'APPROVED',
+  ON_HOLD = 'ON_HOLD',
+}
+
+export enum MaturityDisbursementStatus {
+  NOT_DISBURSED = 'NOT_DISBURSED',
+  AWAITING_FUNDS = 'AWAITING_FUNDS',
+  RESERVED = 'RESERVED',
+  DISBURSED = 'DISBURSED',
+}

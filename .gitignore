@@ -1,0 +1,30 @@
+node_modules/
+dist/
+coverage/
+.env
+.env.local
+.env.*.local
+*.tsbuildinfo
+.DS_Store
+npm-debug.log*
+
+# --- Phase 10A: secrets & sensitive artifacts (never commit) ---
+*.env
+.env.*
+!.env.example
+*credentials*
+*.pem
+*.key
+*.p12
+# Database dumps / exports may contain personal & financial data
+*.archive
+*.bson
+*.gz
+dump/
+backups/
+exports/*.xlsx
+exports/*.csv
+*.pdf
+# Logs (may contain request metadata or dev OTP output)
+logs/
+*.log

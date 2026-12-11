@@ -1,0 +1,11 @@
+process.env.NODE_ENV = 'test';
+process.env.MONGODB_URI = 'mongodb://localhost:27017/sri_ramajeyam_test';
+process.env.JWT_ACCESS_SECRET = 'test-access-secret-key-min-32-characters';
+process.env.JWT_REFRESH_SECRET = 'test-refresh-secret-key-min-32-characters';
+process.env.OTP_HASH_SECRET = 'test-otp-hash-secret-min-32-characters!';
+process.env.OTP_PROVIDER = 'mock';
+process.env.OTP_RESEND_COOLDOWN_SECONDS = '60';
+process.env.LOGIN_MAX_ATTEMPTS = '5';
+process.env.ALLOW_SYNTHETIC_INTER_GROUP_FUNDING = 'true';
+process.env.ALLOW_SYNTHETIC_FUND_CHIT_OPERATIONS = 'true';
+process.env.REAL_MONEY_OPERATIONS_ENABLED = 'false';
