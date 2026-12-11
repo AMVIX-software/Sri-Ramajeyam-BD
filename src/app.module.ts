@@ -9,6 +9,7 @@ import { BusinessClockModule } from '@/common/services/business-clock.module';
 import { appConfig } from '@/config/app.config';
 import { databaseConfig } from '@/config/database.config';
 import { validateEnv } from '@/config/env.validation';
+import { AnnouncementsModule } from '@/modules/announcements/announcements.module';
 import { AuditModule } from '@/modules/audit/audit.module';
 import { AuthModule } from '@/modules/auth/auth.module';
 import { BorrowingInterestModule } from '@/modules/borrowing-interest/borrowing-interest.module';
@@ -27,6 +28,7 @@ import { InterGroupFundingModule } from '@/modules/inter-group-funding/inter-gro
 import { LedgerModule } from '@/modules/ledger/ledger.module';
 import { MaturitySettlementsModule } from '@/modules/maturity-settlements/maturity-settlements.module';
 import { MembersModule } from '@/modules/members/members.module';
+import { NotificationsModule } from '@/modules/notifications/notifications.module';
 import { ObligationsModule } from '@/modules/obligations/obligations.module';
 import { PaymentsModule } from '@/modules/payments/payments.module';
 import { PayoutRequestsModule } from '@/modules/payout-requests/payout-requests.module';
@@ -34,6 +36,7 @@ import { PayoutsModule } from '@/modules/payouts/payouts.module';
 import { ReceiptsModule } from '@/modules/receipts/receipts.module';
 import { ReportsModule } from '@/modules/reports/reports.module';
 import { ReportingFoundationModule } from '@/modules/reports/reporting-foundation.module';
+import { SettingsModule } from '@/modules/settings/settings.module';
 import { StatementsModule } from '@/modules/statements/statements.module';
 import { UsersModule } from '@/modules/users/users.module';
 
@@ -91,6 +94,9 @@ import { UsersModule } from '@/modules/users/users.module';
     ReportsModule,
     StatementsModule,
     ExportsModule,
+    SettingsModule,
+    NotificationsModule,
+    AnnouncementsModule,
   ],
   providers: [
     {

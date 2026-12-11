@@ -14,6 +14,7 @@ import { PdfRendererService } from '@/modules/exports/pdf/pdf-renderer.service';
 import { ReceiptDocumentQueryDto } from '@/modules/receipts/dto/receipt-document-query.dto';
 import { ReceiptStatus, ReceiptType } from '@/modules/receipts/enums/receipt-status.enum';
 import { ReceiptsService, SafeReceipt } from '@/modules/receipts/receipts.service';
+import { SettingsService } from '@/modules/settings/settings.service';
 import {
   ReceiptLanguage,
   ReceiptPaperSize,
@@ -116,6 +117,13 @@ const DOCUMENT_TITLES: Record<
   },
 };
 
+interface ReceiptBranding {
+  nameEn: string;
+  nameTa: string;
+  header: string | null;
+  footer: string | null;
+}
+
 @Injectable()
 export class ReceiptDocumentService {
   private readonly clock: BusinessClockService;
@@ -127,6 +135,7 @@ export class ReceiptDocumentService {
     @InjectModel(FundChitTerm.name) private readonly termModel: Model<FundChitTermDocument>,
     @Optional() private readonly configService?: ConfigService,
     @Optional() clock?: BusinessClockService,
+    @Optional() private readonly settingsService?: SettingsService,
   ) {
     this.clock = clock ?? new BusinessClockService();
   }
@@ -152,7 +161,9 @@ export class ReceiptDocumentService {
         : Promise.resolve(null),
     ]);
 
+    const branding = await this.resolveBranding();
     const html = this.buildHtmlTemplate({
+      branding,
       receipt,
       language,
       paperSize,
@@ -173,13 +184,39 @@ export class ReceiptDocumentService {
   ): Promise<{ buffer: Buffer; receipt: SafeReceipt }> {
     const paperSize = query.paperSize ?? ReceiptPaperSize.A5;
     const { html, receipt } = await this.renderReceiptHtml(receiptId, actor, query);
+    const branding = await this.resolveBranding();
     const buffer = await this.pdfRenderer.renderHtmlToPdfBuffer({
       html,
       paperSize,
       landscape: false,
-      footerLeft: `${receipt.receiptNumber} | ${this.getBusinessDisplayName()}`,
+      footerLeft: `${receipt.receiptNumber} | ${branding.nameEn}`,
     });
     return { buffer, receipt };
+  }
+
+  /**
+   * Organisation branding: stored organisation settings override environment defaults.
+   * Branding is display-only and never affects receipt amounts.
+   */
+  private async resolveBranding(): Promise<ReceiptBranding> {
+    const fallback: ReceiptBranding = {
+      nameEn: this.getBusinessDisplayName(),
+      nameTa: this.getBusinessTamilName(),
+      header: null,
+      footer: null,
+    };
+    if (!this.settingsService) return fallback;
+    try {
+      const org = await this.settingsService.getOrganization();
+      return {
+        nameEn: org.organizationNameEn,
+        nameTa: org.organizationNameTa,
+        header: org.receiptHeader,
+        footer: org.receiptFooter,
+      };
+    } catch {
+      return fallback;
+    }
   }
 
   private getBusinessDisplayName(): string {
@@ -208,6 +245,7 @@ export class ReceiptDocumentService {
   }
 
   private buildHtmlTemplate(params: {
+    branding: ReceiptBranding;
     receipt: SafeReceipt;
     language: ReceiptLanguage;
     paperSize: ReceiptPaperSize;
@@ -215,7 +253,7 @@ export class ReceiptDocumentService {
     recordedByName: string;
     termLabel: string | null;
   }): string {
-    const { receipt, language, paperSize, theme, recordedByName, termLabel } = params;
+    const { branding, receipt, language, paperSize, theme, recordedByName, termLabel } = params;
     const isTamil = language === ReceiptLanguage.TA;
     const isMono = theme === ReceiptTheme.MONOCHROME;
     const isReversed = receipt.status === ReceiptStatus.REVERSED;
@@ -496,8 +534,9 @@ export class ReceiptDocumentService {
       <div class="brand-left">
         ${logoDataUri ? `<img class="brand-logo" src="${logoDataUri}" alt="Logo" />` : ''}
         <div>
-          <div class="brand-en">${escapeHtml(this.getBusinessDisplayName())}</div>
-          <div class="brand-ta">${escapeHtml(this.getBusinessTamilName())}</div>
+          <div class="brand-en">${escapeHtml(branding.nameEn)}</div>
+          <div class="brand-ta">${escapeHtml(branding.nameTa)}</div>
+          ${branding.header ? `<div class="brand-ta">${escapeHtml(branding.header)}</div>` : ''}
         </div>
       </div>
       <div class="doc-title">${escapeHtml(isTamil ? titleMeta.ta : titleMeta.en)}</div>
@@ -573,6 +612,7 @@ export class ReceiptDocumentService {
       <div class="sig-box">${escapeHtml(labels.authSign)}</div>
     </div>
 
+    ${branding.footer ? `<div class="footer-note"><span>${escapeHtml(branding.footer)}</span></div>` : ''}
     <div class="footer-note">
       <span>${escapeHtml(labels.generatedAt)}: ${escapeHtml(generatedIst)}</span>
       <span>INR (PAISE-EXACT SOURCE)</span>

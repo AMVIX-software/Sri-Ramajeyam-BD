@@ -1,6 +1,7 @@
 import { Injectable } from '@nestjs/common';
 import { InjectModel } from '@nestjs/mongoose';
 import { ClientSession, FilterQuery, Model, Types } from 'mongoose';
+import { publishDomainEvent } from '@/common/events/domain-events';
 import { PaginatedResult } from '@/common/interceptors/response.interceptor';
 import { assertValidObjectId } from '@/common/utils/mongo-error.util';
 import { buildPaginationMeta, normalizePagination } from '@/common/utils/pagination.util';
@@ -72,6 +73,19 @@ export class AuditService {
     } else {
       created = await this.auditLogModel.create(docData);
     }
+
+    // Non-financial follow-up (in-app notifications) runs only after the transaction commits.
+    publishDomainEvent(session, {
+      action: input.action,
+      entityType: input.entityType,
+      entityId: input.entityId,
+      actorUserId: input.actorUserId,
+      actorRole: input.actorRole ?? null,
+      groupId: input.groupId ?? null,
+      termId: input.termId ?? null,
+      enrollmentId: input.enrollmentId ?? null,
+      afterState: input.afterState ?? null,
+    });
 
     return this.toSafeAuditLog(created);
   }

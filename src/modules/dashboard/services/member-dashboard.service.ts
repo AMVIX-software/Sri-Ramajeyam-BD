@@ -1,6 +1,6 @@
 import { Injectable } from '@nestjs/common';
 import { InjectModel } from '@nestjs/mongoose';
-import { Model } from 'mongoose';
+import { Model, Types } from 'mongoose';
 import { AuthenticatedUser } from '@/common/types/authenticated-user.types';
 import { calculateEndMonth, generateScheduleDueDate } from '@/common/utils/date.util';
 import { DashboardQueryDto } from '@/modules/dashboard/dto/dashboard-query.dto';
@@ -161,22 +161,27 @@ export class MemberDashboardService {
     private readonly fcSettlementPayModel: Model<FundChitSettlementPaymentDocument>,
   ) {}
 
+  /**
+   * Phase 10C: every query is scoped to the authenticated member (or to the member's own
+   * enrollment / group / term ids), uses lean() + projection, and payment totals are summed
+   * in MongoDB. Output values and response shape are unchanged from the Phase 10B version.
+   */
   async getSummary(actor: AuthenticatedUser, query: DashboardQueryDto): Promise<ReportEnvelope> {
     const member = await this.foundation.resolveMemberForActor(actor);
     const window = this.foundation.resolveWindow(query);
     const todayIst = this.foundation.clock.getTodayIstIsoDate();
+    const memberId = member._id;
 
     const [
       regEnrollments,
       fcEnrollments,
       regObls,
       fcObls,
-      regPayments,
-      fcPayments,
-      fcAllocs,
+      regPaymentTotals,
+      fcPaymentTotals,
       fcPenalties,
-      regPayouts,
-      regPayoutReqs,
+      regPayoutTotals,
+      pendingPayoutRequestsCount,
       regMaturities,
       fcAgreements,
       fcInterestDues,
@@ -185,37 +190,88 @@ export class MemberDashboardService {
       fcSettlements,
       receipts,
     ] = await Promise.all([
-      this.enrollmentModel.find({ memberId: member._id }).exec(),
-      this.fcEnrollmentModel.find({ memberId: member._id }).exec(),
-      this.obligationModel.find({ memberId: member._id }).exec(),
-      this.fcObligationModel.find({ memberId: member._id }).exec(),
-      this.paymentModel
-        .find({ memberId: member._id, status: PaymentStatus.CONFIRMED })
-        .sort({ paymentDate: -1 })
+      this.enrollmentModel.find({ memberId }, { status: 1, payoutStatus: 1 }).lean().exec(),
+      this.fcEnrollmentModel.find({ memberId }, { status: 1 }).lean().exec(),
+      this.obligationModel
+        .find({ memberId }, { totalDuePaise: 1, paidAmountPaise: 1, paymentStatus: 1 })
+        .lean()
         .exec(),
-      this.fcPaymentModel
-        .find({ memberId: member._id, status: PaymentStatus.CONFIRMED })
-        .sort({ paymentDate: -1 })
-        .exec(),
-      this.fcAllocModel.find({ isAdvanceAllocation: true }).exec(),
+      this.fcObligationModel.find({ memberId }, { outstandingAmountPaise: 1 }).lean().exec(),
+      this.sumAndCount(
+        this.paymentModel,
+        { memberId, status: PaymentStatus.CONFIRMED },
+        '$receivedAmountPaise',
+      ),
+      this.sumAndCount(
+        this.fcPaymentModel,
+        { memberId, status: PaymentStatus.CONFIRMED },
+        '$receivedAmountPaise',
+      ),
       this.fcPenaltyModel
-        .find({ memberId: member._id, status: { $ne: PenaltyStatus.WAIVED } })
+        .find(
+          { memberId, status: { $ne: PenaltyStatus.WAIVED } },
+          { outstandingPenaltyAmountPaise: 1 },
+        )
+        .lean()
         .exec(),
-      this.payoutModel.find({ memberId: member._id, status: PayoutRecordStatus.COMPLETED }).exec(),
-      this.payoutRequestModel.find({ memberId: member._id }).exec(),
-      this.maturityModel.find({ memberId: member._id }).exec(),
-      this.fcAgreementModel.find({ memberId: member._id }).exec(),
-      this.fcInterestDueModel.find({ memberId: member._id }).exec(),
-      this.fcCalcModel.find({ memberId: member._id }).sort({ createdAt: -1 }).exec(),
-      this.fcApprovalModel.find({ memberId: member._id }).exec(),
-      this.fcSettlementModel.find({ memberId: member._id }).exec(),
-      this.receiptModel.find({ memberId: member._id }).sort({ issuedAt: -1 }).limit(10).exec(),
+      this.sumAndCount(
+        this.payoutModel,
+        { memberId, status: PayoutRecordStatus.COMPLETED },
+        '$payoutAmountPaise',
+      ),
+      this.payoutRequestModel
+        .countDocuments({
+          memberId,
+          status: {
+            $in: [
+              PayoutRequestStatus.PENDING,
+              PayoutRequestStatus.APPROVED,
+              PayoutRequestStatus.AWAITING_FUNDS,
+              PayoutRequestStatus.RESERVED,
+            ],
+          },
+        })
+        .exec(),
+      this.maturityModel
+        .find({ memberId }, { disbursementStatus: 1, grossEntitlementPaise: 1 })
+        .lean()
+        .exec(),
+      this.fcAgreementModel
+        .find({ memberId }, { outstandingPrincipalPaise: 1, totalPrincipalRepaidPaise: 1 })
+        .lean()
+        .exec(),
+      this.fcInterestDueModel.find({ memberId }, { outstandingInterestPaise: 1 }).lean().exec(),
+      this.fcCalcModel
+        .find({ memberId }, { enrollmentId: 1, maximumCalculatedInterestPaise: 1 })
+        .sort({ createdAt: -1 })
+        .lean()
+        .exec(),
+      this.fcApprovalModel.find({ memberId }, { approvedBenefitPaise: 1 }).lean().exec(),
+      this.fcSettlementModel
+        .find({ memberId }, { settlementStatus: 1, pendingSettlementPaise: 1 })
+        .lean()
+        .exec(),
+      this.receiptModel
+        .find(
+          { memberId },
+          {
+            receiptNumber: 1,
+            receiptType: 1,
+            receivedAmountPaise: 1,
+            paymentDate: 1,
+            status: 1,
+          },
+        )
+        .sort({ issuedAt: -1 })
+        .limit(10)
+        .lean()
+        .exec(),
     ]);
 
-    const fcEnrollIds = new Set(fcEnrollments.map((e) => e._id.toString()));
-    const totalAdvanceSavingsPaise = fcAllocs
-      .filter((a) => fcEnrollIds.has(a.enrollmentId.toString()))
-      .reduce((s, a) => s + a.allocatedAmountPaise, 0);
+    // Advance allocations: only this member's Fund Chit enrollments (index enrollmentId_1_cycleNumber_1).
+    const totalAdvanceSavingsPaise = await this.sumAdvanceAllocations(
+      fcEnrollments.map((e) => e._id),
+    ).then((m) => Array.from(m.values()).reduce((s, v) => s + v, 0));
 
     const activeRegularChitEnrollments = regEnrollments.filter(
       (e) => e.status === EnrollmentStatus.ACTIVE,
@@ -232,8 +288,7 @@ export class MemberDashboardService {
       ).length;
 
     const totalActualSavingsAndContributionsPaidPaise =
-      regPayments.reduce((s, p) => s + p.receivedAmountPaise, 0) +
-      fcPayments.reduce((s, p) => s + p.receivedAmountPaise, 0);
+      regPaymentTotals.total + fcPaymentTotals.total;
 
     const totalOutstandingInstallmentsPaise =
       regObls.reduce((s, o) => s + Math.max(0, o.totalDuePaise - o.paidAmountPaise), 0) +
@@ -244,7 +299,7 @@ export class MemberDashboardService {
       0,
     );
 
-    const regularChitPayoutReceivedPaise = regPayouts.reduce((s, p) => s + p.payoutAmountPaise, 0);
+    const regularChitPayoutReceivedPaise = regPayoutTotals.total;
     const regularChitPayoutStatusSummary = {
       receivedCount: regEnrollments.filter(
         (e) => e.payoutStatus === EnrollmentPayoutStatus.RECEIVED,
@@ -252,26 +307,19 @@ export class MemberDashboardService {
       notReceivedCount: regEnrollments.filter(
         (e) => e.payoutStatus === EnrollmentPayoutStatus.NOT_RECEIVED,
       ).length,
-      pendingRequestsCount: regPayoutReqs.filter((r) =>
-        [
-          PayoutRequestStatus.PENDING,
-          PayoutRequestStatus.APPROVED,
-          PayoutRequestStatus.AWAITING_FUNDS,
-          PayoutRequestStatus.RESERVED,
-        ].includes(r.status),
-      ).length,
+      pendingRequestsCount: pendingPayoutRequestsCount,
     };
 
     // Latest calculation per enrollment for estimated eligible savings interest
-    const latestCalcByEnroll = new Map<string, FundChitMaturityCalculationDocument>();
+    const latestCalcByEnroll = new Map<string, number>();
     for (const c of fcCalcs) {
       const eid = c.enrollmentId.toString();
       if (!latestCalcByEnroll.has(eid)) {
-        latestCalcByEnroll.set(eid, c);
+        latestCalcByEnroll.set(eid, c.maximumCalculatedInterestPaise);
       }
     }
     const estimatedEligibleSavingsInterestPaise = Array.from(latestCalcByEnroll.values()).reduce(
-      (s, c) => s + c.maximumCalculatedInterestPaise,
+      (s, v) => s + v,
       0,
     );
     const approvedMaturityBenefitPaise = fcApprovals.reduce(
@@ -327,7 +375,7 @@ export class MemberDashboardService {
       approvedMaturityBenefitPaise,
       pendingMaturitySettlementPaise,
       upcomingPaymentsCount,
-      recentTransactionsCount: regPayments.length + fcPayments.length,
+      recentTransactionsCount: regPaymentTotals.count + fcPaymentTotals.count,
       recentReceiptsCount: receipts.length,
       recentReceipts: receipts.map((r) => ({
         id: r._id.toString(),
@@ -356,52 +404,157 @@ export class MemberDashboardService {
     const member = await this.foundation.resolveMemberForActor(actor);
     const window = this.foundation.resolveWindow(query);
     const todayIst = this.foundation.clock.getTodayIstIsoDate();
+    const memberId = member._id;
 
+    // Stage 1: member-scoped records only.
     const [
       regEnrollments,
       fcEnrollments,
-      regGroups,
-      fcGroups,
-      fcTerms,
-      fcCycles,
       regObls,
       fcObls,
-      fcAllocs,
       fcPenalties,
       regPayoutReqs,
       regMaturities,
       fcAgreements,
       fcSettlements,
     ] = await Promise.all([
-      this.enrollmentModel.find({ memberId: member._id }).sort({ createdAt: -1 }).exec(),
-      this.fcEnrollmentModel.find({ memberId: member._id }).sort({ createdAt: -1 }).exec(),
-      this.groupModel.find({ type: GroupType.FIXED_CHIT }).exec(),
-      this.fcGroupModel.find({}).exec(),
-      this.fcTermModel.find({}).exec(),
-      this.fcCycleModel.find({ isContinuationCycle: false }).sort({ cycleNumber: 1 }).exec(),
-      this.obligationModel.find({ memberId: member._id }).sort({ monthNumber: 1 }).exec(),
-      this.fcObligationModel.find({ memberId: member._id }).sort({ cycleNumber: 1 }).exec(),
-      this.fcAllocModel.find({ isAdvanceAllocation: true }).exec(),
-      this.fcPenaltyModel
-        .find({ memberId: member._id, status: { $ne: PenaltyStatus.WAIVED } })
+      this.enrollmentModel
+        .find({ memberId }, { enrollmentCode: 1, groupId: 1, payoutStatus: 1, status: 1 })
+        .sort({ createdAt: -1 })
+        .lean()
         .exec(),
-      this.payoutRequestModel.find({ memberId: member._id }).exec(),
-      this.maturityModel.find({ memberId: member._id }).exec(),
-      this.fcAgreementModel.find({ memberId: member._id }).exec(),
-      this.fcSettlementModel.find({ memberId: member._id }).exec(),
+      this.fcEnrollmentModel
+        .find(
+          { memberId },
+          { enrollmentCode: 1, groupId: 1, termId: 1, savingsAmountPaise: 1, status: 1 },
+        )
+        .sort({ createdAt: -1 })
+        .lean()
+        .exec(),
+      this.obligationModel
+        .find({ memberId }, { enrollmentId: 1, dueDate: 1, totalDuePaise: 1, paidAmountPaise: 1 })
+        .sort({ monthNumber: 1 })
+        .lean()
+        .exec(),
+      this.fcObligationModel
+        .find(
+          { memberId },
+          {
+            enrollmentId: 1,
+            collectionDate: 1,
+            scheduledAmountPaise: 1,
+            paidAmountPaise: 1,
+            outstandingAmountPaise: 1,
+          },
+        )
+        .sort({ cycleNumber: 1 })
+        .lean()
+        .exec(),
+      this.fcPenaltyModel
+        .find(
+          { memberId, status: { $ne: PenaltyStatus.WAIVED } },
+          { enrollmentId: 1, outstandingPenaltyAmountPaise: 1 },
+        )
+        .lean()
+        .exec(),
+      this.payoutRequestModel.find({ memberId }, { enrollmentId: 1, status: 1 }).lean().exec(),
+      this.maturityModel
+        .find({ memberId }, { enrollmentId: 1, disbursementStatus: 1 })
+        .lean()
+        .exec(),
+      this.fcAgreementModel
+        .find({ memberId }, { enrollmentId: 1, agreementStatus: 1 })
+        .lean()
+        .exec(),
+      this.fcSettlementModel
+        .find({ memberId }, { enrollmentId: 1, settlementStatus: 1 })
+        .lean()
+        .exec(),
+    ]);
+
+    // Stage 2: reference data restricted to the ids the member is actually enrolled in.
+    const regGroupIds = uniqueIds(regEnrollments.map((e) => e.groupId));
+    const fcGroupIds = uniqueIds(fcEnrollments.map((e) => e.groupId));
+    const fcTermIds = uniqueIds(fcEnrollments.map((e) => e.termId));
+
+    const [regGroups, fcGroups, fcTerms, fcCycles, advanceByEnrollment] = await Promise.all([
+      regGroupIds.length
+        ? this.groupModel
+            .find(
+              { _id: { $in: regGroupIds }, type: GroupType.FIXED_CHIT },
+              {
+                groupCode: 1,
+                name: 1,
+                startMonth: 1,
+                durationMonths: 1,
+                dueDay: 1,
+                baseContributionPaise: 1,
+              },
+            )
+            .lean()
+            .exec()
+        : Promise.resolve([]),
+      fcGroupIds.length
+        ? this.fcGroupModel
+            .find({ _id: { $in: fcGroupIds } }, { groupCode: 1, groupName: 1 })
+            .lean()
+            .exec()
+        : Promise.resolve([]),
+      fcTermIds.length
+        ? this.fcTermModel
+            .find(
+              { _id: { $in: fcTermIds } },
+              {
+                termCode: 1,
+                termNumber: 1,
+                collectionSchedule: 1,
+                status: 1,
+                startDate: 1,
+                expectedEndDate: 1,
+                durationCycles: 1,
+              },
+            )
+            .lean()
+            .exec()
+        : Promise.resolve([]),
+      fcTermIds.length
+        ? this.fcCycleModel
+            .find(
+              { termId: { $in: fcTermIds }, isContinuationCycle: false },
+              { termId: 1, collectionDate: 1 },
+            )
+            .lean()
+            .exec()
+        : Promise.resolve([]),
+      this.sumAdvanceAllocations(fcEnrollments.map((e) => e._id)),
     ]);
 
     const regGroupMap = new Map(regGroups.map((g) => [g._id.toString(), g]));
     const fcGroupMap = new Map(fcGroups.map((g) => [g._id.toString(), g]));
     const fcTermMap = new Map(fcTerms.map((t) => [t._id.toString(), t]));
+    const completedCyclesByTerm = new Map<string, number>();
+    for (const c of fcCycles) {
+      if (c.collectionDate <= todayIst) {
+        const k = c.termId.toString();
+        completedCyclesByTerm.set(k, (completedCyclesByTerm.get(k) ?? 0) + 1);
+      }
+    }
+    const regOblsByEnroll = groupBy(regObls, (o) => o.enrollmentId.toString());
+    const fcOblsByEnroll = groupBy(fcObls, (o) => o.enrollmentId.toString());
+    const penaltiesByEnroll = groupBy(fcPenalties, (p) => p.enrollmentId.toString());
+    const agreementsByEnroll = groupBy(fcAgreements, (a) => a.enrollmentId.toString());
+    const firstReqByEnroll = firstBy(regPayoutReqs, (r) => r.enrollmentId.toString());
+    const maturityByEnroll = firstBy(regMaturities, (m) => m.enrollmentId.toString());
+    const settlementByEnroll = firstBy(fcSettlements, (s) => s.enrollmentId.toString());
 
     const regRows = regEnrollments.map((e) => {
+      const eid = e._id.toString();
       const g = regGroupMap.get(e.groupId.toString());
-      const obls = regObls.filter((o) => o.enrollmentId.equals(e._id));
+      const obls = regOblsByEnroll.get(eid) ?? [];
       const dueToDateObls = obls.filter((o) => o.dueDate <= todayIst);
       const nextObl = obls.find((o) => o.paidAmountPaise < o.totalDuePaise) ?? null;
-      const latestReq = regPayoutReqs.find((r) => r.enrollmentId.equals(e._id)) ?? null;
-      const maturity = regMaturities.find((m) => m.enrollmentId.equals(e._id)) ?? null;
+      const latestReq = firstReqByEnroll.get(eid) ?? null;
+      const maturity = maturityByEnroll.get(eid) ?? null;
 
       const totalDuration = g?.durationMonths ?? 0;
       const completedMonths = g
@@ -419,7 +572,7 @@ export class MemberDashboardService {
         g && endMonth ? generateScheduleDueDate(g.startMonth, g.durationMonths, g.dueDay) : null;
 
       return {
-        enrollmentId: e._id.toString(),
+        enrollmentId: eid,
         enrollmentCode: e.enrollmentCode,
         groupId: e.groupId.toString(),
         groupCode: g?.groupCode ?? null,
@@ -454,24 +607,22 @@ export class MemberDashboardService {
     });
 
     const fcRows = fcEnrollments.map((e) => {
+      const eid = e._id.toString();
       const g = fcGroupMap.get(e.groupId.toString());
       const t = fcTermMap.get(e.termId.toString());
-      const termCycles = fcCycles.filter((c) => c.termId.equals(e.termId));
-      const obls = fcObls.filter((o) => o.enrollmentId.equals(e._id));
+      const obls = fcOblsByEnroll.get(eid) ?? [];
       const dueToDateObls = obls.filter((o) => o.collectionDate <= todayIst);
       const nextObl = obls.find((o) => o.outstandingAmountPaise > 0) ?? null;
-      const advPaise = fcAllocs
-        .filter((a) => a.enrollmentId.equals(e._id))
-        .reduce((s, a) => s + a.allocatedAmountPaise, 0);
-      const penalties = fcPenalties.filter((p) => p.enrollmentId.equals(e._id));
-      const ags = fcAgreements.filter((a) => a.enrollmentId.equals(e._id));
-      const settlement = fcSettlements.find((s) => s.enrollmentId.equals(e._id)) ?? null;
+      const advPaise = advanceByEnrollment.get(eid) ?? 0;
+      const penalties = penaltiesByEnroll.get(eid) ?? [];
+      const ags = agreementsByEnroll.get(eid) ?? [];
+      const settlement = settlementByEnroll.get(eid) ?? null;
 
       const totalDuration = t?.durationCycles ?? 0;
-      const completedCycles = termCycles.filter((c) => c.collectionDate <= todayIst).length;
+      const completedCycles = completedCyclesByTerm.get(e.termId.toString()) ?? 0;
 
       return {
-        enrollmentId: e._id.toString(),
+        enrollmentId: eid,
         enrollmentCode: e.enrollmentCode,
         groupId: e.groupId.toString(),
         groupCode: g?.groupCode ?? null,
@@ -520,6 +671,42 @@ export class MemberDashboardService {
       },
       data: rows,
     });
+  }
+
+  /** Integer-paise $sum + count computed in MongoDB (no documents loaded into memory). */
+  private async sumAndCount(
+    // eslint-disable-next-line @typescript-eslint/no-explicit-any
+    model: Model<any>,
+    match: Record<string, unknown>,
+    field: string,
+  ): Promise<{ total: number; count: number }> {
+    const rows = await model
+      .aggregate<{ total: number; count: number }>([
+        { $match: match },
+        { $group: { _id: null, total: { $sum: field }, count: { $sum: 1 } } },
+      ])
+      .exec();
+    return { total: rows[0]?.total ?? 0, count: rows[0]?.count ?? 0 };
+  }
+
+  /** Advance-allocation paise per enrollment, restricted to the given enrollment ids. */
+  private async sumAdvanceAllocations(
+    enrollmentIds: Types.ObjectId[],
+  ): Promise<Map<string, number>> {
+    const result = new Map<string, number>();
+    if (enrollmentIds.length === 0) {
+      return result;
+    }
+    const rows = await this.fcAllocModel
+      .aggregate<{ _id: Types.ObjectId; total: number }>([
+        { $match: { enrollmentId: { $in: enrollmentIds }, isAdvanceAllocation: true } },
+        { $group: { _id: '$enrollmentId', total: { $sum: '$allocatedAmountPaise' } } },
+      ])
+      .exec();
+    for (const r of rows) {
+      result.set(r._id.toString(), r.total);
+    }
+    return result;
   }
 
   async getUpcomingPayments(
@@ -787,4 +974,37 @@ export class MemberDashboardService {
       reportType: 'MEMBER_FINANCIAL_SUMMARY',
     };
   }
+}
+
+function uniqueIds(ids: Types.ObjectId[]): Types.ObjectId[] {
+  const seen = new Map<string, Types.ObjectId>();
+  for (const id of ids) {
+    seen.set(id.toString(), id);
+  }
+  return Array.from(seen.values());
+}
+
+function groupBy<T>(items: T[], key: (item: T) => string): Map<string, T[]> {
+  const map = new Map<string, T[]>();
+  for (const item of items) {
+    const k = key(item);
+    const list = map.get(k);
+    if (list) {
+      list.push(item);
+    } else {
+      map.set(k, [item]);
+    }
+  }
+  return map;
+}
+
+function firstBy<T>(items: T[], key: (item: T) => string): Map<string, T> {
+  const map = new Map<string, T>();
+  for (const item of items) {
+    const k = key(item);
+    if (!map.has(k)) {
+      map.set(k, item);
+    }
+  }
+  return map;
 }

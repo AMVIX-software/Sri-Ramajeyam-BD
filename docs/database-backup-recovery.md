@@ -48,3 +48,18 @@ Proposed (no-cost) procedure:
 ## 5. Interrupted operations
 
 All financial postings run inside MongoDB transactions with idempotency records written in the same transaction. A crash or shutdown mid-request aborts the transaction (no partial posting); the client may safely retry with the **same** `Idempotency-Key`. Operators should confirm status in the UI before re-submitting with a new key.
+
+## 6. Staging backup & restore (Phase 10C)
+
+Applies to the synthetic-data Atlas **staging** project only. **Not performed** — the restore drill remains **PENDING** until separately authorised.
+
+- **Atlas M0 snapshots:** documented as private preview (daily, last 4 kept, no on-demand). Do not rely on them; treat logical dumps as the backup of record.
+- **Logical backup** (owner machine, MongoDB Database Tools installed):
+  `mongodump --uri "<STAGING_URI_WITH_BACKUP_USER>" --db sri_ramajeyam_staging --gzip --archive=sr-staging-$(date +%F).archive`
+  using the read-only `sr_staging_backup` user. Type the URI in the shell (or use `--config` with a file outside the repo, permission 600); never commit it.
+- **Storage:** encrypted disk or encrypted archive in owner-controlled storage; keep ≥ 7 dated archives; never in Git, never in a public bucket.
+- **Restore (isolated only):** to a *different* database name, e.g.
+  `mongorestore --uri "<RESTORE_TARGET_URI>" --gzip --archive=<file> --nsFrom 'sri_ramajeyam_staging.*' --nsTo 'sr_restore_check.*'`
+  Never restore over the live staging or any production database.
+- **Verification checklist:** collection counts match the dump log; indexes present (`getIndexes()` vs schemas, incl. new `notifications`, `announcements`, `organization_settings`, `user_preferences`); start a local backend against `sr_restore_check` (`NODE_ENV=development`, mock OTP); trial balance debits = credits; reconciliation report clean; spot-check 3 receipts; record dump time (RPO) and restore duration (RTO); drop `sr_restore_check` afterwards.
+- **Credentials:** backup user is read-only; rotate its password after any suspected exposure.

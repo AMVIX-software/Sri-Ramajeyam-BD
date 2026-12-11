@@ -1,0 +1,60 @@
+# Render Blueprint — STAGING ONLY (synthetic data, admin-only login, no real money).
+# Creating a service from this file is an owner action; nothing deploys automatically.
+# Secrets use `sync: false`: Render prompts for them in the dashboard; they never live in Git.
+services:
+  - type: web
+    name: sri-ramajeyam-api-staging
+    runtime: node
+    plan: free
+    region: singapore
+    branch: main
+    autoDeploy: false
+    # devDependencies (Nest CLI, TypeScript) are needed to compile even though NODE_ENV=production.
+    buildCommand: npm ci --include=dev && npm run build
+    startCommand: npm run start:prod
+    healthCheckPath: /api/v1/health/ready
+    envVars:
+      - key: NODE_ENV
+        value: production
+      - key: API_PREFIX
+        value: api/v1
+      - key: MONGODB_URI
+        sync: false
+      - key: FRONTEND_URL
+        sync: false
+      - key: TRUST_PROXY
+        value: "1"
+      - key: JWT_ACCESS_SECRET
+        sync: false
+      - key: JWT_REFRESH_SECRET
+        sync: false
+      - key: OTP_HASH_SECRET
+        sync: false
+      - key: JWT_ACCESS_EXPIRES_IN
+        value: 15m
+      - key: JWT_REFRESH_EXPIRES_IN
+        value: 7d
+      - key: JWT_ISSUER
+        value: sri-ramajeyam-api
+      - key: JWT_AUDIENCE
+        value: sri-ramajeyam-app
+      - key: OTP_PROVIDER
+        value: disabled
+      - key: OTP_DEV_LOG_ENABLED
+        value: "false"
+      - key: SWAGGER_ENABLED
+        value: "false"
+      - key: ALLOW_SYNTHETIC_INTER_GROUP_FUNDING
+        value: "false"
+      - key: ALLOW_SYNTHETIC_FUND_CHIT_OPERATIONS
+        value: "false"
+      - key: REAL_MONEY_OPERATIONS_ENABLED
+        value: "false"
+      - key: WHATSAPP_ENABLED
+        value: "false"
+      - key: APP_TIMEZONE
+        value: Asia/Kolkata
+      - key: APP_CURRENCY
+        value: INR
+      - key: REPORT_EXPORT_MAX_ROWS
+        value: "5000"

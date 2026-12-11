@@ -12,12 +12,14 @@ import { ReceiptsService } from '@/modules/receipts/receipts.service';
 import { Receipt, ReceiptSchema } from '@/modules/receipts/schemas/receipt.schema';
 import { ReceiptDocumentService } from '@/modules/receipts/services/receipt-document.service';
 import { ReportingFoundationModule } from '@/modules/reports/reporting-foundation.module';
+import { SettingsModule } from '@/modules/settings/settings.module';
 import { User, UserSchema } from '@/modules/users/schemas/user.schema';
 
 @Module({
   imports: [
     AuditModule,
     ReportingFoundationModule,
+    SettingsModule,
     MongooseModule.forFeature([
       { name: Receipt.name, schema: ReceiptSchema },
       { name: Member.name, schema: MemberSchema },

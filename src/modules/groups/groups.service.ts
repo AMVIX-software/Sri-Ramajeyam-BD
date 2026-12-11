@@ -22,6 +22,7 @@ import {
 } from '@/common/utils/mongo-error.util';
 import { buildPaginationMeta, normalizePagination } from '@/common/utils/pagination.util';
 import { runInTransaction } from '@/common/utils/transaction.util';
+import { DomainEventAction, publishDomainEvent } from '@/common/events/domain-events';
 import { OCCUPIED_ENROLLMENT_STATUSES } from '@/modules/enrollments/enums/enrollment-status.enum';
 import { Enrollment, EnrollmentDocument } from '@/modules/enrollments/schemas/enrollment.schema';
 import { CreateGroupDto } from '@/modules/groups/dto/create-group.dto';
@@ -380,6 +381,15 @@ export class GroupsService {
       group.activatedAt = new Date();
       group.updatedBy = new Types.ObjectId(actorUserId);
       const saved = await group.save({ session });
+
+      publishDomainEvent(session, {
+        action: DomainEventAction.REGULAR_GROUP_ACTIVATED,
+        entityType: 'GROUP',
+        entityId: saved._id.toString(),
+        actorUserId,
+        groupId: saved._id.toString(),
+        afterState: { groupCode: saved.groupCode, groupName: saved.name },
+      });
 
       return this.toGroupDetailsView(saved, session);
     });

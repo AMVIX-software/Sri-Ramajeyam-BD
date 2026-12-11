@@ -21,6 +21,7 @@ import { getCalendarMonthDifference } from '@/common/utils/date.util';
 import { assertValidObjectId, isMongoDuplicateKeyError } from '@/common/utils/mongo-error.util';
 import { buildPaginationMeta, normalizePagination } from '@/common/utils/pagination.util';
 import { runInTransaction } from '@/common/utils/transaction.util';
+import { DomainEventAction, publishDomainEvent } from '@/common/events/domain-events';
 import { CreateEnrollmentDto } from '@/modules/enrollments/dto/create-enrollment.dto';
 import { EnrollmentQueryDto } from '@/modules/enrollments/dto/enrollment-query.dto';
 import { PreviewLateJoiningDto } from '@/modules/enrollments/dto/preview-late-joining.dto';
@@ -150,6 +151,17 @@ export class EnrollmentsService {
             session,
           );
         }
+
+        publishDomainEvent(session, {
+          action: DomainEventAction.REGULAR_ENROLLMENT_CREATED,
+          entityType: 'ENROLLMENT',
+          entityId: created._id.toString(),
+          actorUserId,
+          groupId: group._id.toString(),
+          enrollmentId: created._id.toString(),
+          memberId: member._id.toString(),
+          afterState: { enrollmentCode, groupName: group.name },
+        });
 
         return { created, member, group };
       } catch (error: unknown) {

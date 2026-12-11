@@ -34,9 +34,9 @@ Statuses: IMPLEMENTED · PARTIALLY_IMPLEMENTED · MISSING · STATICALLY_VERIFIED
 | Receipts (PDF, print, EN/TA) | `/admin/receipts`, `/member/receipts` | `receipts` | IMPLEMENTED | STATICALLY_VERIFIED | Visual quality manual | No |
 | Exports (XLSX/CSV) | `/admin/reports` | `exports` | IMPLEMENTED | STATICALLY_VERIFIED | exceljs advisory F-20 | No |
 | Audit logs | `/admin/audit-logs` | `audit` | IMPLEMENTED | STATICALLY_VERIFIED | — | No |
-| Notifications | `/admin/notifications`, `/member/notifications` | `dashboard` (read-only) | PARTIALLY_IMPLEMENTED | STATICALLY_VERIFIED | No dispatch (WhatsApp disabled by policy) | No |
-| Announcements | `/admin/announcements` | — | MISSING (backend) | NOT_APPLICABLE | Honest placeholder | No |
-| Settings | `/admin/settings` | `health` | PARTIALLY_IMPLEMENTED (read-only by design) | STATICALLY_VERIFIED | — | No |
-| Localization EN/TA | all | — | PARTIALLY_IMPLEMENTED | STATICALLY_VERIFIED (key parity) | Page-body strings hard-coded English | No |
+| Notifications | `/admin/notifications`, `/member/notifications`, bell | `notifications` | IMPLEMENTED (10C, in-app only) | STATICALLY_VERIFIED | Reminders manual (no scheduler); no WhatsApp/SMS | No |
+| Announcements | `/admin/announcements`, `/member/announcements` | `announcements` | IMPLEMENTED (10C) | STATICALLY_VERIFIED | Plain text only | No |
+| Settings | `/admin/settings`, `/member/profile` | `settings` | IMPLEMENTED (10C) | STATICALLY_VERIFIED | Logo via env path only; financial config stays in group/term workflows | No |
+| Localization EN/TA | all | — | IMPLEMENTED (10C) | STATICALLY_VERIFIED (key parity 1654) | Tamil terminology owner review pending | No |
 | Responsive layout | all | — | IMPLEMENTED | NOT_APPLICABLE (visual) | — | No |
 | Dependencies | — | — | — | — | mongoose 9 (F-02) | **BLOCKED** |

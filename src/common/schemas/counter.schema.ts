@@ -39,7 +39,8 @@ export type EntityCounterKey =
   | 'FUND_CHIT_SETTLEMENT'
   | 'FUND_CHIT_SETTLEMENT_PAYMENT'
   | 'FUND_CHIT_EARLY_EXIT'
-  | 'FUND_CHIT_EXPENSE';
+  | 'FUND_CHIT_EXPENSE'
+  | 'ANNOUNCEMENT';
 
 export type EntityCodePrefix =
   | 'MEM'
@@ -77,7 +78,8 @@ export type EntityCodePrefix =
   | 'FST'
   | 'FSP'
   | 'FEE'
-  | 'FEX';
+  | 'FEX'
+  | 'ANN';
 
 /**
  * Atomic sequence counter document stored in MongoDB to prevent
