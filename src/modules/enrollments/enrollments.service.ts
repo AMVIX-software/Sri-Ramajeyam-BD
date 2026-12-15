@@ -418,11 +418,11 @@ export class EnrollmentsService {
       group.baseContributionPaise !== null &&
       group.monthlyInterestPaise !== null
     ) {
-      const sampleMonth =
-        enrollment.confirmedPayoutMonth !== null &&
-        enrollment.confirmedPayoutMonth < group.durationMonths
-          ? enrollment.confirmedPayoutMonth + 1
-          : enrollment.joiningMonthNumber;
+      const termState = this.clock.resolveGroupTermState(group.startMonth, group.durationMonths);
+      const currentGroupMonth = Math.min(
+        group.durationMonths,
+        Math.max(1, termState.calendarMonthIndex),
+      );
 
       currentMonthContributionPaise = calculateMonthlyContribution(
         {
@@ -433,7 +433,7 @@ export class EnrollmentsService {
           startMonth: group.startMonth,
           dueDay: group.dueDay,
         },
-        sampleMonth,
+        currentGroupMonth,
         enrollment.confirmedPayoutMonth ?? null,
       );
 

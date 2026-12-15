@@ -86,8 +86,14 @@ import {
   FundChitTerm,
   FundChitTermDocument,
 } from '@/modules/fund-chit/terms/schemas/fund-chit-term.schema';
+import { GroupStatus } from '@/modules/groups/enums/group-status.enum';
 import { GroupType } from '@/modules/groups/enums/group-type.enum';
 import { Group, GroupDocument } from '@/modules/groups/schemas/group.schema';
+import {
+  calculateMonthlyContribution,
+  calculatePayoutAmount,
+  FixedChitConfig,
+} from '@/modules/groups/utils/chit-calculator.util';
 import { MaturityDisbursementStatus } from '@/modules/maturity-settlements/enums/maturity-settlement.enum';
 import {
   MaturitySettlement,
@@ -100,7 +106,10 @@ import {
 } from '@/modules/obligations/schemas/monthly-obligation.schema';
 import { PaymentStatus } from '@/modules/payments/enums/payment.enum';
 import { Payment, PaymentDocument } from '@/modules/payments/schemas/payment.schema';
-import { PayoutRequestStatus } from '@/modules/payout-requests/enums/payout-request-status.enum';
+import {
+  ACTIVE_PAYOUT_REQUEST_STATUSES,
+  PayoutRequestStatus,
+} from '@/modules/payout-requests/enums/payout-request-status.enum';
 import {
   PayoutRequest,
   PayoutRequestDocument,
@@ -404,6 +413,7 @@ export class MemberDashboardService {
     const member = await this.foundation.resolveMemberForActor(actor);
     const window = this.foundation.resolveWindow(query);
     const todayIst = this.foundation.clock.getTodayIstIsoDate();
+    const currentIstMonth = this.foundation.clock.getCurrentIstYearMonth();
     const memberId = member._id;
 
     // Stage 1: member-scoped records only.
@@ -414,25 +424,60 @@ export class MemberDashboardService {
       fcObls,
       fcPenalties,
       regPayoutReqs,
+      regPayouts,
       regMaturities,
       fcAgreements,
       fcSettlements,
     ] = await Promise.all([
       this.enrollmentModel
-        .find({ memberId }, { enrollmentCode: 1, groupId: 1, payoutStatus: 1, status: 1 })
-        .sort({ createdAt: -1 })
+        .find(
+          { memberId },
+          {
+            enrollmentCode: 1,
+            enrollmentNumber: 1,
+            joiningMonthNumber: 1,
+            groupId: 1,
+            payoutStatus: 1,
+            confirmedPayoutMonth: 1,
+            confirmedPayoutDate: 1,
+            confirmedPayoutAmountPaise: 1,
+            payoutId: 1,
+            status: 1,
+          },
+        )
+        .sort({ groupId: 1, enrollmentNumber: 1, createdAt: 1 })
         .lean()
         .exec(),
       this.fcEnrollmentModel
         .find(
           { memberId },
-          { enrollmentCode: 1, groupId: 1, termId: 1, savingsAmountPaise: 1, status: 1 },
+          {
+            enrollmentCode: 1,
+            enrollmentNumber: 1,
+            groupId: 1,
+            termId: 1,
+            savingsAmountPaise: 1,
+            status: 1,
+          },
         )
         .sort({ createdAt: -1 })
         .lean()
         .exec(),
       this.obligationModel
-        .find({ memberId }, { enrollmentId: 1, dueDate: 1, totalDuePaise: 1, paidAmountPaise: 1 })
+        .find(
+          { memberId },
+          {
+            enrollmentId: 1,
+            monthNumber: 1,
+            obligationMonth: 1,
+            dueDate: 1,
+            baseContributionPaise: 1,
+            additionalContributionPaise: 1,
+            totalDuePaise: 1,
+            paidAmountPaise: 1,
+            paymentStatus: 1,
+          },
+        )
         .sort({ monthNumber: 1 })
         .lean()
         .exec(),
@@ -457,9 +502,49 @@ export class MemberDashboardService {
         )
         .lean()
         .exec(),
-      this.payoutRequestModel.find({ memberId }, { enrollmentId: 1, status: 1 }).lean().exec(),
+      this.payoutRequestModel
+        .find(
+          { memberId },
+          {
+            enrollmentId: 1,
+            requestCode: 1,
+            status: 1,
+            requestedGroupMonth: 1,
+            quotedPayoutAmountPaise: 1,
+            approvedPayoutAmountPaise: 1,
+            confirmedApplicableAmountPaise: 1,
+            requestedAt: 1,
+          },
+        )
+        .sort({ requestedAt: -1 })
+        .lean()
+        .exec(),
+      this.payoutModel
+        .find(
+          { memberId, status: PayoutRecordStatus.COMPLETED },
+          {
+            enrollmentId: 1,
+            payoutCode: 1,
+            payoutAmountPaise: 1,
+            applicablePayoutGroupMonth: 1,
+            disbursementDate: 1,
+            receiptId: 1,
+          },
+        )
+        .lean()
+        .exec(),
       this.maturityModel
-        .find({ memberId }, { enrollmentId: 1, disbursementStatus: 1 })
+        .find(
+          { memberId },
+          {
+            enrollmentId: 1,
+            settlementCode: 1,
+            grossEntitlementPaise: 1,
+            reviewStatus: 1,
+            disbursementStatus: 1,
+            receiptId: 1,
+          },
+        )
         .lean()
         .exec(),
       this.fcAgreementModel
@@ -485,10 +570,13 @@ export class MemberDashboardService {
               {
                 groupCode: 1,
                 name: 1,
+                status: 1,
                 startMonth: 1,
                 durationMonths: 1,
                 dueDay: 1,
+                initialPayoutPaise: 1,
                 baseContributionPaise: 1,
+                monthlyInterestPaise: 1,
               },
             )
             .lean()
@@ -496,7 +584,7 @@ export class MemberDashboardService {
         : Promise.resolve([]),
       fcGroupIds.length
         ? this.fcGroupModel
-            .find({ _id: { $in: fcGroupIds } }, { groupCode: 1, groupName: 1 })
+            .find({ _id: { $in: fcGroupIds } }, { groupCode: 1, groupName: 1, status: 1 })
             .lean()
             .exec()
         : Promise.resolve([]),
@@ -543,7 +631,8 @@ export class MemberDashboardService {
     const fcOblsByEnroll = groupBy(fcObls, (o) => o.enrollmentId.toString());
     const penaltiesByEnroll = groupBy(fcPenalties, (p) => p.enrollmentId.toString());
     const agreementsByEnroll = groupBy(fcAgreements, (a) => a.enrollmentId.toString());
-    const firstReqByEnroll = firstBy(regPayoutReqs, (r) => r.enrollmentId.toString());
+    const regReqsByEnroll = groupBy(regPayoutReqs, (r) => r.enrollmentId.toString());
+    const regPayoutByEnroll = firstBy(regPayouts, (p) => p.enrollmentId.toString());
     const maturityByEnroll = firstBy(regMaturities, (m) => m.enrollmentId.toString());
     const settlementByEnroll = firstBy(fcSettlements, (s) => s.enrollmentId.toString());
 
@@ -553,55 +642,168 @@ export class MemberDashboardService {
       const obls = regOblsByEnroll.get(eid) ?? [];
       const dueToDateObls = obls.filter((o) => o.dueDate <= todayIst);
       const nextObl = obls.find((o) => o.paidAmountPaise < o.totalDuePaise) ?? null;
-      const latestReq = firstReqByEnroll.get(eid) ?? null;
+      const enrollReqs = regReqsByEnroll.get(eid) ?? [];
+      const activeReq =
+        enrollReqs.find((r) => ACTIVE_PAYOUT_REQUEST_STATUSES.includes(r.status)) ?? null;
+      const latestReq = activeReq ?? enrollReqs[0] ?? null;
+      const completedPayout = regPayoutByEnroll.get(eid) ?? null;
       const maturity = maturityByEnroll.get(eid) ?? null;
 
       const totalDuration = g?.durationMonths ?? 0;
-      const completedMonths = g
-        ? Math.max(
-            0,
-            Math.min(
-              totalDuration,
-              this.foundation.clock.resolveGroupTermState(g.startMonth, g.durationMonths)
-                .calendarMonthIndex,
-            ),
-          )
+      const termState = g
+        ? this.foundation.clock.resolveGroupTermState(g.startMonth, g.durationMonths)
+        : null;
+      const completedMonths = termState
+        ? Math.max(0, Math.min(totalDuration, termState.calendarMonthIndex))
         : 0;
       const endMonth = g ? calculateEndMonth(g.startMonth, g.durationMonths) : null;
       const expectedMaturityDate =
         g && endMonth ? generateScheduleDueDate(g.startMonth, g.durationMonths, g.dueDay) : null;
 
+      const fixedConfig: FixedChitConfig | null =
+        g &&
+        g.initialPayoutPaise !== null &&
+        g.baseContributionPaise !== null &&
+        g.monthlyInterestPaise !== null
+          ? {
+              initialPayoutPaise: g.initialPayoutPaise,
+              baseContributionPaise: g.baseContributionPaise,
+              monthlyInterestPaise: g.monthlyInterestPaise,
+              durationMonths: g.durationMonths,
+              startMonth: g.startMonth,
+              dueDay: g.dueDay,
+            }
+          : null;
+
+      const currentMonthNumber =
+        termState && termState.isWithinTerm ? termState.calendarMonthIndex : null;
+      const currentMonthObl =
+        obls.find((o) =>
+          currentMonthNumber !== null
+            ? o.monthNumber === currentMonthNumber
+            : o.obligationMonth === currentIstMonth,
+        ) ?? null;
+
+      const currentMonthDuePaise = currentMonthObl?.totalDuePaise ?? 0;
+      const currentMonthPaidPaise = currentMonthObl?.paidAmountPaise ?? 0;
+      const currentMonthOutstandingPaise = Math.max(
+        0,
+        currentMonthDuePaise - currentMonthPaidPaise,
+      );
+
+      const previousMonthsOutstandingPaise = obls
+        .filter((o) =>
+          currentMonthNumber !== null
+            ? o.monthNumber < currentMonthNumber
+            : o.obligationMonth < currentIstMonth,
+        )
+        .reduce((s, o) => s + Math.max(0, o.totalDuePaise - o.paidAmountPaise), 0);
+
+      const totalOutstandingPaise = obls.reduce(
+        (s, o) => s + Math.max(0, o.totalDuePaise - o.paidAmountPaise),
+        0,
+      );
+
+      let currentMonthContributionPaise = g?.baseContributionPaise ?? 0;
+      if (fixedConfig && e.status === EnrollmentStatus.ACTIVE) {
+        const effectiveMonth = Math.min(
+          fixedConfig.durationMonths,
+          Math.max(1, termState?.calendarMonthIndex ?? 1),
+        );
+        currentMonthContributionPaise = calculateMonthlyContribution(
+          fixedConfig,
+          effectiveMonth,
+          e.confirmedPayoutMonth ?? null,
+        );
+      }
+
+      const currentApplicablePayoutPaise =
+        fixedConfig && termState?.isWithinTerm
+          ? calculatePayoutAmount(fixedConfig, termState.calendarMonthIndex)
+          : null;
+
+      const canRequestPayout =
+        e.status === EnrollmentStatus.ACTIVE &&
+        g?.status === GroupStatus.ACTIVE &&
+        e.payoutStatus !== EnrollmentPayoutStatus.RECEIVED &&
+        e.confirmedPayoutMonth === null &&
+        activeReq === null &&
+        Boolean(termState?.isWithinTerm);
+
       return {
         enrollmentId: eid,
         enrollmentCode: e.enrollmentCode,
+        enrollmentNumber: e.enrollmentNumber,
+        joiningMonthNumber: e.joiningMonthNumber,
         groupId: e.groupId.toString(),
         groupCode: g?.groupCode ?? null,
         groupName: g?.name ?? 'Unknown Group',
+        groupStatus: g?.status ?? 'ACTIVE',
         groupType: GroupType.FIXED_CHIT,
         termInfo: null,
+        startMonth: g?.startMonth ?? null,
+        endMonth,
         startDate: g ? `${g.startMonth}-${String(g.dueDay).padStart(2, '0')}` : null,
         expectedMaturityDate,
         totalDuration,
         completedCyclesOrMonths: completedMonths,
         remainingCyclesOrMonths: Math.max(0, totalDuration - completedMonths),
         fixedContributionOrSavingsPaise: g?.baseContributionPaise ?? 0,
+        monthlyInterestPaise: g?.monthlyInterestPaise ?? 0,
+        currentMonthNumber,
+        currentMonthContributionPaise,
+        currentMonthDuePaise,
+        currentMonthPaidPaise,
+        currentMonthOutstandingPaise,
+        previousMonthsOutstandingPaise,
         scheduledAmountDueToDatePaise: dueToDateObls.reduce((s, o) => s + o.totalDuePaise, 0),
         actualAmountPaidToDatePaise: obls.reduce((s, o) => s + o.paidAmountPaise, 0),
-        outstandingAmountDuePaise: obls.reduce(
-          (s, o) => s + Math.max(0, o.totalDuePaise - o.paidAmountPaise),
-          0,
-        ),
+        outstandingAmountDuePaise: totalOutstandingPaise,
         advancePaymentsPaise: 0,
         nextCollectionDate: nextObl?.dueDate ?? null,
         nextDueAmountPaise: nextObl
           ? Math.max(0, nextObl.totalDuePaise - nextObl.paidAmountPaise)
           : 0,
         applicablePenaltyPaise: 0,
+        payoutStatus: e.payoutStatus,
+        confirmedPayoutMonth:
+          e.confirmedPayoutMonth ?? completedPayout?.applicablePayoutGroupMonth ?? null,
+        confirmedPayoutDate: e.confirmedPayoutDate ?? completedPayout?.disbursementDate ?? null,
+        confirmedPayoutAmountPaise:
+          e.confirmedPayoutAmountPaise ?? completedPayout?.payoutAmountPaise ?? null,
+        payoutId: e.payoutId?.toString() ?? completedPayout?._id.toString() ?? null,
+        payoutCode: completedPayout?.payoutCode ?? null,
+        payoutReceiptId: completedPayout?.receiptId?.toString() ?? null,
+        currentApplicablePayoutPaise,
+        canRequestPayout,
+        activePayoutRequest: activeReq
+          ? {
+              requestId: activeReq._id.toString(),
+              requestCode: activeReq.requestCode,
+              status: activeReq.status,
+              requestedGroupMonth: activeReq.requestedGroupMonth,
+              quotedPayoutAmountPaise: activeReq.quotedPayoutAmountPaise,
+              currentApplicablePayoutPaise:
+                currentApplicablePayoutPaise ??
+                activeReq.confirmedApplicableAmountPaise ??
+                activeReq.approvedPayoutAmountPaise ??
+                activeReq.quotedPayoutAmountPaise,
+            }
+          : null,
         payoutOrFundStatus:
           e.payoutStatus === EnrollmentPayoutStatus.RECEIVED
             ? 'PAYOUT_RECEIVED'
             : (latestReq?.status ?? e.payoutStatus),
         maturityStatus: maturity?.disbursementStatus ?? 'NOT_MATURED',
+        maturitySettlement: maturity
+          ? {
+              settlementCode: maturity.settlementCode,
+              grossEntitlementPaise: maturity.grossEntitlementPaise,
+              reviewStatus: maturity.reviewStatus,
+              disbursementStatus: maturity.disbursementStatus,
+              receiptId: maturity.receiptId?.toString() ?? null,
+            }
+          : null,
         enrollmentStatus: e.status,
       };
     });
@@ -620,13 +822,26 @@ export class MemberDashboardService {
 
       const totalDuration = t?.durationCycles ?? 0;
       const completedCycles = completedCyclesByTerm.get(e.termId.toString()) ?? 0;
+      const totalOutstanding = obls.reduce((s, o) => s + o.outstandingAmountPaise, 0);
+      const currentCycleObl = dueToDateObls[dueToDateObls.length - 1] ?? null;
+      const currentMonthDuePaise = currentCycleObl?.scheduledAmountPaise ?? 0;
+      const currentMonthPaidPaise = currentCycleObl?.paidAmountPaise ?? 0;
+      const currentMonthOutstandingPaise = currentCycleObl?.outstandingAmountPaise ?? 0;
+      const previousMonthsOutstandingPaise = Math.max(
+        0,
+        dueToDateObls.reduce((s, o) => s + o.outstandingAmountPaise, 0) -
+          currentMonthOutstandingPaise,
+      );
 
       return {
         enrollmentId: eid,
         enrollmentCode: e.enrollmentCode,
+        enrollmentNumber: e.enrollmentNumber,
+        joiningMonthNumber: 1,
         groupId: e.groupId.toString(),
         groupCode: g?.groupCode ?? null,
         groupName: g?.groupName ?? 'Unknown Fund Chit Group',
+        groupStatus: t?.status ?? g?.status ?? 'ACTIVE',
         groupType: GroupType.FUND_CHIT,
         termInfo: t
           ? {
@@ -637,37 +852,169 @@ export class MemberDashboardService {
               status: t.status,
             }
           : null,
+        startMonth: null,
+        endMonth: null,
         startDate: t?.startDate ?? null,
         expectedMaturityDate: t?.expectedEndDate ?? null,
         totalDuration,
         completedCyclesOrMonths: completedCycles,
         remainingCyclesOrMonths: Math.max(0, totalDuration - completedCycles),
         fixedContributionOrSavingsPaise: e.savingsAmountPaise,
+        monthlyInterestPaise: 0,
+        currentMonthNumber: completedCycles || null,
+        currentMonthContributionPaise: e.savingsAmountPaise,
+        currentMonthDuePaise,
+        currentMonthPaidPaise,
+        currentMonthOutstandingPaise,
+        previousMonthsOutstandingPaise,
         scheduledAmountDueToDatePaise: dueToDateObls.reduce(
           (s, o) => s + o.scheduledAmountPaise,
           0,
         ),
         actualAmountPaidToDatePaise: obls.reduce((s, o) => s + o.paidAmountPaise, 0),
-        outstandingAmountDuePaise: obls.reduce((s, o) => s + o.outstandingAmountPaise, 0),
+        outstandingAmountDuePaise: totalOutstanding,
         advancePaymentsPaise: advPaise,
         nextCollectionDate: nextObl?.collectionDate ?? null,
         nextDueAmountPaise: nextObl?.outstandingAmountPaise ?? 0,
         applicablePenaltyPaise: penalties.reduce((s, p) => s + p.outstandingPenaltyAmountPaise, 0),
+        payoutStatus: 'NOT_RECEIVED',
+        confirmedPayoutMonth: null,
+        confirmedPayoutDate: null,
+        confirmedPayoutAmountPaise: null,
+        payoutId: null,
+        payoutCode: null,
+        payoutReceiptId: null,
+        currentApplicablePayoutPaise: null,
+        canRequestPayout: false,
+        activePayoutRequest: null,
         payoutOrFundStatus: ags.length > 0 ? (ags[0]?.agreementStatus ?? 'NONE') : 'NO_FUND_TAKEN',
         maturityStatus: settlement?.settlementStatus ?? 'NOT_MATURED',
+        maturitySettlement: null,
         enrollmentStatus: e.status,
       };
     });
 
     const rows = [...regRows, ...fcRows];
+    const groupsMap = new Map<
+      string,
+      {
+        groupId: string;
+        groupCode: string | null;
+        groupName: string;
+        groupType: GroupType;
+        groupStatus: string;
+        termInfo: (typeof fcRows)[number]['termInfo'];
+        startDate: string | null;
+        expectedMaturityDate: string | null;
+        durationMonths: number;
+        completedCyclesOrMonths: number;
+        totalEnrollments: number;
+        activeEnrollments: number;
+        monthlyBaseContributionPaise: number;
+        currentMonthContributionPaise: number;
+        currentMonthDuePaise: number;
+        currentMonthPaidPaise: number;
+        currentMonthOutstandingPaise: number;
+        previousMonthsOutstandingPaise: number;
+        scheduledAmountDueToDatePaise: number;
+        actualAmountPaidToDatePaise: number;
+        totalOutstandingPaise: number;
+        advancePaymentsPaise: number;
+        applicablePenaltyPaise: number;
+        payoutSummary: {
+          receivedCount: number;
+          notReceivedCount: number;
+          activeRequestCount: number;
+        };
+        enrollments: typeof rows;
+      }
+    >();
+
+    for (const row of rows) {
+      const key = `${row.groupType}:${row.groupId}`;
+      const isActive =
+        row.groupType === GroupType.FIXED_CHIT
+          ? row.enrollmentStatus === EnrollmentStatus.ACTIVE
+          : row.enrollmentStatus === FundChitEnrollmentStatus.ACTIVE;
+
+      let groupEntry = groupsMap.get(key);
+      if (!groupEntry) {
+        groupEntry = {
+          groupId: row.groupId,
+          groupCode: row.groupCode,
+          groupName: row.groupName,
+          groupType: row.groupType,
+          groupStatus: row.groupStatus,
+          termInfo: row.termInfo,
+          startDate: row.startDate,
+          expectedMaturityDate: row.expectedMaturityDate,
+          durationMonths: row.totalDuration,
+          completedCyclesOrMonths: row.completedCyclesOrMonths,
+          totalEnrollments: 0,
+          activeEnrollments: 0,
+          monthlyBaseContributionPaise: 0,
+          currentMonthContributionPaise: 0,
+          currentMonthDuePaise: 0,
+          currentMonthPaidPaise: 0,
+          currentMonthOutstandingPaise: 0,
+          previousMonthsOutstandingPaise: 0,
+          scheduledAmountDueToDatePaise: 0,
+          actualAmountPaidToDatePaise: 0,
+          totalOutstandingPaise: 0,
+          advancePaymentsPaise: 0,
+          applicablePenaltyPaise: 0,
+          payoutSummary: {
+            receivedCount: 0,
+            notReceivedCount: 0,
+            activeRequestCount: 0,
+          },
+          enrollments: [],
+        };
+        groupsMap.set(key, groupEntry);
+      }
+
+      groupEntry.totalEnrollments += 1;
+      if (isActive) {
+        groupEntry.activeEnrollments += 1;
+        groupEntry.monthlyBaseContributionPaise += row.fixedContributionOrSavingsPaise;
+        groupEntry.currentMonthContributionPaise += row.currentMonthContributionPaise;
+      }
+      groupEntry.currentMonthDuePaise += row.currentMonthDuePaise;
+      groupEntry.currentMonthPaidPaise += row.currentMonthPaidPaise;
+      groupEntry.currentMonthOutstandingPaise += row.currentMonthOutstandingPaise;
+      groupEntry.previousMonthsOutstandingPaise += row.previousMonthsOutstandingPaise;
+      groupEntry.scheduledAmountDueToDatePaise += row.scheduledAmountDueToDatePaise;
+      groupEntry.actualAmountPaidToDatePaise += row.actualAmountPaidToDatePaise;
+      groupEntry.totalOutstandingPaise += row.outstandingAmountDuePaise;
+      groupEntry.advancePaymentsPaise += row.advancePaymentsPaise;
+      groupEntry.applicablePenaltyPaise += row.applicablePenaltyPaise;
+
+      if (row.groupType === GroupType.FIXED_CHIT) {
+        if (row.payoutStatus === (EnrollmentPayoutStatus.RECEIVED as string)) {
+          groupEntry.payoutSummary.receivedCount += 1;
+        } else {
+          groupEntry.payoutSummary.notReceivedCount += 1;
+        }
+        if (row.activePayoutRequest) {
+          groupEntry.payoutSummary.activeRequestCount += 1;
+        }
+      }
+
+      groupEntry.enrollments.push(row);
+    }
+
+    const groupedGroups = Array.from(groupsMap.values());
+
     return this.foundation.envelope({
       reportType: 'MEMBER_ENROLLMENT_SUMMARIES',
       asOfDate: window.asOfDate,
       filters: { memberId: member._id.toString() },
       summary: {
         totalEnrollments: rows.length,
+        distinctGroupCount: groupedGroups.length,
         regularChitCount: regRows.length,
         fundChitCount: fcRows.length,
+        groups: groupedGroups,
       },
       data: rows,
     });
