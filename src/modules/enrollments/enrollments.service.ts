@@ -104,6 +104,11 @@ export class EnrollmentsService {
       if (!group) {
         throw new NotFoundException('Group not found.');
       }
+      if (group.type === GroupType.ELA_CHIT) {
+        throw new BadRequestException(
+          'Enrollments for ELA_CHIT groups are disabled pending approved auction and financial policies.',
+        );
+      }
       if (group.status !== GroupStatus.DRAFT && group.status !== GroupStatus.ACTIVE) {
         throw new BadRequestException(
           `Enrollments are permitted only in DRAFT or ACTIVE groups (current status: ${group.status}).`,

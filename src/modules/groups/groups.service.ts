@@ -4,6 +4,7 @@ import {
   ForbiddenException,
   Injectable,
   NotFoundException,
+  Optional,
 } from '@nestjs/common';
 import { InjectConnection, InjectModel } from '@nestjs/mongoose';
 import { ClientSession, Connection, FilterQuery, Model, Types } from 'mongoose';
@@ -23,14 +24,21 @@ import {
 import { buildPaginationMeta, normalizePagination } from '@/common/utils/pagination.util';
 import { runInTransaction } from '@/common/utils/transaction.util';
 import { DomainEventAction, publishDomainEvent } from '@/common/events/domain-events';
+import { AuditService } from '@/modules/audit/audit.service';
+import { AuditAction, AuditEntityType } from '@/modules/audit/enums/audit-action.enum';
 import { OCCUPIED_ENROLLMENT_STATUSES } from '@/modules/enrollments/enums/enrollment-status.enum';
 import { Enrollment, EnrollmentDocument } from '@/modules/enrollments/schemas/enrollment.schema';
 import { CreateGroupDto } from '@/modules/groups/dto/create-group.dto';
 import { GroupQueryDto } from '@/modules/groups/dto/group-query.dto';
+import { PreviewElaScheduleDto } from '@/modules/groups/dto/preview-ela-schedule.dto';
 import { PreviewScheduleDto } from '@/modules/groups/dto/preview-schedule.dto';
 import { UpdateGroupDto } from '@/modules/groups/dto/update-group.dto';
 import { GroupStatus } from '@/modules/groups/enums/group-status.enum';
-import { GroupType } from '@/modules/groups/enums/group-type.enum';
+import {
+  ElaCollectionFrequency,
+  ElaScheduleMode,
+  GroupType,
+} from '@/modules/groups/enums/group-type.enum';
 import { Group, GroupDocument } from '@/modules/groups/schemas/group.schema';
 import {
   buildGroupSummaryBase,
@@ -47,6 +55,12 @@ import {
   validateDurationMonths,
   validateFixedChitConfig,
 } from '@/modules/groups/utils/chit-calculator.util';
+import {
+  buildElaSchedulePreview,
+  ElaSchedulePreviewView,
+  NormalizedElaCycle,
+  validateAndNormalizeElaSchedule,
+} from '@/modules/groups/utils/ela-chit.util';
 import { Member, MemberDocument } from '@/modules/members/schemas/member.schema';
 import { UserRole } from '@/modules/users/enums/user-role.enum';
 
@@ -75,7 +89,17 @@ export class GroupsService {
     @InjectModel(Enrollment.name) private readonly enrollmentModel: Model<EnrollmentDocument>,
     @InjectModel(Member.name) private readonly memberModel: Model<MemberDocument>,
     @InjectModel(Counter.name) private readonly counterModel: Model<CounterDocument>,
+    @Optional() private readonly auditService?: AuditService,
   ) {}
+
+  previewElaSchedule(dto: PreviewElaScheduleDto): ElaSchedulePreviewView {
+    return buildElaSchedulePreview({
+      cycles: dto.elaCycles,
+      durationCycles: dto.durationCycles,
+      startMonth: dto.startMonth,
+      collectionFrequency: dto.collectionFrequency,
+    });
+  }
 
   previewSchedule(dto: PreviewScheduleDto): SchedulePreviewView {
     validateDurationMonths(dto.durationMonths);
@@ -109,6 +133,12 @@ export class GroupsService {
   }
 
   async create(dto: CreateGroupDto, actorUserId: string): Promise<GroupDetailsView> {
+    if (dto.type === GroupType.FUND_CHIT || dto.type === GroupType.AMAVASAI_SAVINGS) {
+      throw new BadRequestException(
+        'Fund Chit groups must be created through the /fund-chit/groups workflow.',
+      );
+    }
+
     validateDurationMonths(dto.durationMonths);
     parseYearMonth(dto.startMonth);
 
@@ -120,6 +150,11 @@ export class GroupsService {
       startMonth: dto.startMonth,
       dueDay: dto.dueDay,
     });
+
+    const elaSchedule: NormalizedElaCycle[] | null =
+      dto.type === GroupType.ELA_CHIT
+        ? validateAndNormalizeElaSchedule(dto.elaCycles, dto.durationMonths, dto.startMonth)
+        : null;
 
     return runInTransaction(this.connection, async (session) => {
       const groupCode = dto.groupCode
@@ -143,6 +178,16 @@ export class GroupsService {
               currency: 'INR',
               status: GroupStatus.DRAFT,
               calculationVersion: 1,
+              collectionFrequency:
+                dto.type === GroupType.ELA_CHIT
+                  ? (dto.collectionFrequency ?? ElaCollectionFrequency.MONTHLY)
+                  : null,
+              scheduleMode:
+                dto.type === GroupType.ELA_CHIT
+                  ? (dto.scheduleMode ?? ElaScheduleMode.MANUAL)
+                  : null,
+              templateKey: dto.type === GroupType.ELA_CHIT ? dto.templateKey?.trim() || null : null,
+              elaSchedule,
               activatedAt: null,
               createdBy: new Types.ObjectId(actorUserId),
               updatedBy: new Types.ObjectId(actorUserId),
@@ -153,6 +198,29 @@ export class GroupsService {
 
         if (!created) {
           throw new Error('Failed to create savings group.');
+        }
+
+        if (dto.type === GroupType.ELA_CHIT && this.auditService) {
+          await this.auditService.record(
+            {
+              action: AuditAction.ELA_CHIT_DRAFT_CREATED,
+              entityType: AuditEntityType.GROUP,
+              entityId: created._id.toString(),
+              actorUserId,
+              groupId: created._id.toString(),
+              afterState: {
+                groupCode: created.groupCode,
+                name: created.name,
+                type: created.type,
+                status: created.status,
+                durationMonths: created.durationMonths,
+                scheduleMode: created.scheduleMode,
+                templateKey: created.templateKey,
+                cycleCount: elaSchedule?.length ?? 0,
+              },
+            },
+            session,
+          );
         }
 
         return this.toGroupDetailsView(created, session);
@@ -186,6 +254,7 @@ export class GroupsService {
     if (actor.role === UserRole.MEMBER) {
       const memberGroupIds = await this.getMemberEnrolledGroupIds(actor.userId);
       filter._id = { $in: memberGroupIds };
+      filter.$nor = [{ type: GroupType.ELA_CHIT, status: GroupStatus.DRAFT }];
     }
 
     const [docs, total] = await Promise.all([
@@ -219,6 +288,9 @@ export class GroupsService {
     }
 
     if (actor.role === UserRole.MEMBER) {
+      if (group.type === GroupType.ELA_CHIT && group.status === GroupStatus.DRAFT) {
+        throw new ForbiddenException('Unpublished draft groups are not accessible to members.');
+      }
       await this.assertMemberEnrolledInGroup(actor.userId, objectId);
     }
 
@@ -233,6 +305,9 @@ export class GroupsService {
     }
 
     if (actor.role === UserRole.MEMBER) {
+      if (group.type === GroupType.ELA_CHIT && group.status === GroupStatus.DRAFT) {
+        throw new ForbiddenException('Unpublished draft groups are not accessible to members.');
+      }
       await this.assertMemberEnrolledInGroup(actor.userId, objectId);
     }
 
@@ -265,7 +340,11 @@ export class GroupsService {
         dto.monthlyInterestPaise !== undefined ||
         dto.durationMonths !== undefined ||
         dto.startMonth !== undefined ||
-        dto.dueDay !== undefined;
+        dto.dueDay !== undefined ||
+        dto.elaCycles !== undefined ||
+        dto.collectionFrequency !== undefined ||
+        dto.scheduleMode !== undefined ||
+        dto.templateKey !== undefined;
 
       if (group.status !== GroupStatus.DRAFT && touchesFinancialFields) {
         throw new BadRequestException(
@@ -310,32 +389,76 @@ export class GroupsService {
         const nextDueDay = dto.dueDay ?? group.dueDay;
         parseYearMonth(nextStartMonth);
 
-        const nextInitialPayout = dto.initialPayoutPaise ?? group.initialPayoutPaise ?? null;
-        const nextBaseContribution =
-          dto.baseContributionPaise ?? group.baseContributionPaise ?? null;
-        const nextMonthlyInterest = dto.monthlyInterestPaise ?? group.monthlyInterestPaise ?? null;
+        if (group.type === GroupType.ELA_CHIT) {
+          const nextCycles = dto.elaCycles ?? group.elaSchedule;
+          const normalizedEla = validateAndNormalizeElaSchedule(
+            nextCycles,
+            nextDuration,
+            nextStartMonth,
+          );
+          group.durationMonths = nextDuration;
+          group.startMonth = nextStartMonth;
+          group.dueDay = nextDueDay;
+          group.elaSchedule = normalizedEla;
+          if (dto.collectionFrequency !== undefined) {
+            group.collectionFrequency = dto.collectionFrequency;
+          }
+          if (dto.scheduleMode !== undefined) {
+            group.scheduleMode = dto.scheduleMode;
+          }
+          if (dto.templateKey !== undefined) {
+            group.templateKey = dto.templateKey?.trim() || null;
+          }
+        } else {
+          const nextInitialPayout = dto.initialPayoutPaise ?? group.initialPayoutPaise ?? null;
+          const nextBaseContribution =
+            dto.baseContributionPaise ?? group.baseContributionPaise ?? null;
+          const nextMonthlyInterest =
+            dto.monthlyInterestPaise ?? group.monthlyInterestPaise ?? null;
 
-        const validatedConfig = this.validateAndBuildGroupFinancialConfig(group.type, {
-          initialPayoutPaise: nextInitialPayout,
-          baseContributionPaise: nextBaseContribution,
-          monthlyInterestPaise: nextMonthlyInterest,
-          durationMonths: nextDuration,
-          startMonth: nextStartMonth,
-          dueDay: nextDueDay,
-        });
+          const validatedConfig = this.validateAndBuildGroupFinancialConfig(group.type, {
+            initialPayoutPaise: nextInitialPayout,
+            baseContributionPaise: nextBaseContribution,
+            monthlyInterestPaise: nextMonthlyInterest,
+            durationMonths: nextDuration,
+            startMonth: nextStartMonth,
+            dueDay: nextDueDay,
+          });
 
-        group.durationMonths = nextDuration;
-        group.startMonth = nextStartMonth;
-        group.dueDay = nextDueDay;
-        if (validatedConfig) {
-          group.initialPayoutPaise = validatedConfig.initialPayoutPaise;
-          group.baseContributionPaise = validatedConfig.baseContributionPaise;
-          group.monthlyInterestPaise = validatedConfig.monthlyInterestPaise;
+          group.durationMonths = nextDuration;
+          group.startMonth = nextStartMonth;
+          group.dueDay = nextDueDay;
+          if (validatedConfig) {
+            group.initialPayoutPaise = validatedConfig.initialPayoutPaise;
+            group.baseContributionPaise = validatedConfig.baseContributionPaise;
+            group.monthlyInterestPaise = validatedConfig.monthlyInterestPaise;
+          }
         }
       }
 
       group.updatedBy = new Types.ObjectId(actorUserId);
       const saved = await group.save({ session });
+
+      if (saved.type === GroupType.ELA_CHIT && this.auditService) {
+        await this.auditService.record(
+          {
+            action: AuditAction.ELA_CHIT_DRAFT_UPDATED,
+            entityType: AuditEntityType.GROUP,
+            entityId: saved._id.toString(),
+            actorUserId,
+            groupId: saved._id.toString(),
+            afterState: {
+              groupCode: saved.groupCode,
+              name: saved.name,
+              durationMonths: saved.durationMonths,
+              startMonth: saved.startMonth,
+              cycleCount: saved.elaSchedule?.length ?? 0,
+            },
+          },
+          session,
+        );
+      }
+
       return this.toGroupDetailsView(saved, session);
     });
   }
@@ -347,6 +470,12 @@ export class GroupsService {
       const group = await this.groupModel.findById(objectId, null, { session }).exec();
       if (!group) {
         throw new NotFoundException('Group not found.');
+      }
+
+      if (group.type === GroupType.ELA_CHIT) {
+        throw new ForbiddenException(
+          'Ela Chit activation and live auction/financial operations are disabled pending approved auction, dividend, commission, and legal rules.',
+        );
       }
 
       if (group.status !== GroupStatus.DRAFT) {
@@ -523,10 +652,21 @@ export class GroupsService {
       group.type === GroupType.FIXED_CHIT
         ? generatePayoutSchedule(this.extractFixedConfigOrThrow(group))
         : null;
+    const elaSchedule: NormalizedElaCycle[] | null =
+      group.type === GroupType.ELA_CHIT
+        ? (group.elaSchedule ?? []).map((c) => ({
+            cycleNumber: c.cycleNumber,
+            dueDate: c.dueDate ?? null,
+            monthLabel: c.monthLabel ?? null,
+            contributionPaise: c.contributionPaise,
+            scheduledPayoutPaise: c.scheduledPayoutPaise,
+          }))
+        : null;
 
     return {
       ...summary,
       payoutSchedule,
+      elaSchedule,
     };
   }
 
@@ -551,6 +691,16 @@ export class GroupsService {
     }
 
     const endMonth = calculateEndMonth(group.startMonth, group.durationMonths);
+    if (group.type === GroupType.ELA_CHIT) {
+      const cycles = group.elaSchedule ?? [];
+      const firstCycle = cycles[0];
+      const lastCycle = cycles[cycles.length - 1];
+      return buildGroupSummaryBase(group, participation, endMonth, undefined, {
+        baseContributionPaise: firstCycle ? firstCycle.contributionPaise : null,
+        firstMonthPayoutPaise: firstCycle ? firstCycle.scheduledPayoutPaise : null,
+        finalMonthPayoutPaise: lastCycle ? lastCycle.scheduledPayoutPaise : null,
+      });
+    }
     return buildGroupSummaryBase(group, participation, endMonth);
   }
 

@@ -85,6 +85,11 @@ Roles: A = admin, M = member. Business rules: see `business-rules.md`, `fund-chi
 | 69 | Rate limiting behind proxies | staging | A | Repeated failed logins | Throttling applies per client, not one shared limit for all users (check `TRUST_PROXY`) | May need tuning | P2 |
 | 70 | Deployment configuration | Render/Netlify | — | Follow `deployment-guide.md`; health `/api/v1/health`, `/health/ready` | Service refuses unsafe env (mock OTP, Swagger, real money); cold start ~1 min tolerated; no financial records created on startup | — | P1 |
 | 71 | Staging limitations | staging | A | Fund Chit posting, inter-group funding, PDF download | Clear disabled / unavailable errors, no partial postings | By design | P2 |
+| 72 | Group card alignment & filtering | `/admin/groups` | A | Inspect DRAFT (3 buttons), ACTIVE (1 button), ELA_CHIT DRAFT (2 buttons) across 360/768/1440 px; filter by Regular/Fund/Ela & status | No awkward 3rd-button wrap on desktop, clean 2-col mobile grid, no horizontal overflow | — | P3 |
+| 73 | Unified chit creation (Regular Chit) | `/admin/groups/new` → `/admin/groups` | A | Select Regular Chit, preview schedule, save DRAFT, activate from list | Redirects to `/admin/groups` with `DRAFT` status; M1 ₹50,000 → M25 ₹57,200; no stale fields when switching types | — | P1 |
+| 74 | Unified chit creation (Fund Chit 403 in prod) | `/admin/groups/new` | A | Select Fund Chit, run read-only calendar preview, submit create against production-flagged BE | Calendar preview works; create returns 403, preserves form values, no retry storm, no false toast | By design | P1 |
+| 75 | Ela Chit draft creation & templates | `/admin/groups/new`, `/admin/groups/[id]` | A | Load Plan A–E, test custom cycle count, edit draft row, paste/CSV import, preview & save DRAFT | Exact poster values preserved; negative/duplicate/missing/mismatched rows rejected; activation & enrollment remain blocked | Auction/cash blocked pending approval | P2 |
+| 76 | Ela Chit member isolation | `/member/groups`, `/member/payouts` | M | Verify unpublished ELA_CHIT drafts never appear for members | Zero fictional obligations, zero payout requests, zero Regular Chit math applied | — | P1 |
 
 ### Previously deferred automated scenarios (run manually)
 

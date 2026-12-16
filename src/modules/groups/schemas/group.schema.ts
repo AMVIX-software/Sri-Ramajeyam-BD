@@ -1,9 +1,33 @@
 import { Prop, Schema, SchemaFactory } from '@nestjs/mongoose';
 import { HydratedDocument, Types } from 'mongoose';
 import { GroupStatus } from '@/modules/groups/enums/group-status.enum';
-import { GroupType } from '@/modules/groups/enums/group-type.enum';
+import {
+  ElaCollectionFrequency,
+  ElaScheduleMode,
+  GroupType,
+} from '@/modules/groups/enums/group-type.enum';
 
 export type GroupDocument = HydratedDocument<Group>;
+
+@Schema({ _id: false })
+export class ElaChitCycleItem {
+  @Prop({ type: Number, required: true, min: 1, max: 120 })
+  cycleNumber!: number;
+
+  @Prop({ type: String, trim: true, default: null })
+  dueDate!: string | null;
+
+  @Prop({ type: String, trim: true, maxlength: 40, default: null })
+  monthLabel!: string | null;
+
+  @Prop({ type: Number, required: true, min: 100 })
+  contributionPaise!: number;
+
+  @Prop({ type: Number, required: true, min: 100 })
+  scheduledPayoutPaise!: number;
+}
+
+export const ElaChitCycleItemSchema = SchemaFactory.createForClass(ElaChitCycleItem);
 
 /**
  * Savings / Chit Group schema.
@@ -64,6 +88,18 @@ export class Group {
 
   @Prop({ type: Types.ObjectId, default: null })
   currentTermId!: Types.ObjectId | null;
+
+  @Prop({ type: String, enum: ElaCollectionFrequency, default: null })
+  collectionFrequency!: ElaCollectionFrequency | null;
+
+  @Prop({ type: String, enum: ElaScheduleMode, default: null })
+  scheduleMode!: ElaScheduleMode | null;
+
+  @Prop({ type: String, trim: true, maxlength: 60, default: null })
+  templateKey!: string | null;
+
+  @Prop({ type: [ElaChitCycleItemSchema], default: null })
+  elaSchedule!: ElaChitCycleItem[] | null;
 
   @Prop({ type: Date, default: null })
   activatedAt!: Date | null;

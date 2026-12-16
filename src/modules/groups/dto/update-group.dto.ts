@@ -1,5 +1,8 @@
 import { ApiPropertyOptional } from '@nestjs/swagger';
+import { Type } from 'class-transformer';
 import {
+  IsArray,
+  IsEnum,
   IsInt,
   IsOptional,
   IsString,
@@ -8,7 +11,10 @@ import {
   MaxLength,
   Min,
   MinLength,
+  ValidateNested,
 } from 'class-validator';
+import { ElaCycleDto } from '@/modules/groups/dto/preview-ela-schedule.dto';
+import { ElaCollectionFrequency, ElaScheduleMode } from '@/modules/groups/enums/group-type.enum';
 
 export class UpdateGroupDto {
   @ApiPropertyOptional({ example: 'Sri Ramajeyam Fixed Chit Group A' })
@@ -73,4 +79,30 @@ export class UpdateGroupDto {
   @Min(1)
   @Max(28)
   dueDay?: number;
+
+  @ApiPropertyOptional({ enum: ElaCollectionFrequency, description: 'Editable only while DRAFT' })
+  @IsOptional()
+  @IsEnum(ElaCollectionFrequency)
+  collectionFrequency?: ElaCollectionFrequency;
+
+  @ApiPropertyOptional({ enum: ElaScheduleMode, description: 'Editable only while DRAFT' })
+  @IsOptional()
+  @IsEnum(ElaScheduleMode)
+  scheduleMode?: ElaScheduleMode;
+
+  @ApiPropertyOptional({ example: 'PLAN_A_12M_5000' })
+  @IsOptional()
+  @IsString()
+  @MaxLength(60)
+  templateKey?: string;
+
+  @ApiPropertyOptional({
+    type: [ElaCycleDto],
+    description: 'Editable only while ELA_CHIT is DRAFT',
+  })
+  @IsOptional()
+  @IsArray()
+  @ValidateNested({ each: true })
+  @Type(() => ElaCycleDto)
+  elaCycles?: ElaCycleDto[];
 }

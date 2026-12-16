@@ -12,6 +12,7 @@ import { BorrowingQueryDto } from '@/modules/borrowings/dto/borrowing.dto';
 import { BorrowingDetailsView } from '@/modules/borrowings/types/borrowing.types';
 import { CreateGroupDto } from '@/modules/groups/dto/create-group.dto';
 import { GroupQueryDto } from '@/modules/groups/dto/group-query.dto';
+import { PreviewElaScheduleDto } from '@/modules/groups/dto/preview-ela-schedule.dto';
 import { PreviewScheduleDto } from '@/modules/groups/dto/preview-schedule.dto';
 import { UpdateGroupDto } from '@/modules/groups/dto/update-group.dto';
 import { GroupEnrollmentRow, GroupsService } from '@/modules/groups/groups.service';
@@ -20,6 +21,7 @@ import {
   SafeGroupSummary,
   SchedulePreviewView,
 } from '@/modules/groups/types/group.types';
+import { ElaSchedulePreviewView } from '@/modules/groups/utils/ela-chit.util';
 import { FundReservationStatus } from '@/modules/fund-reservations/enums/fund-reservation.enum';
 import { FundReservationsService } from '@/modules/fund-reservations/fund-reservations.service';
 import { SafeFundReservation } from '@/modules/fund-reservations/types/fund-reservation.types';
@@ -54,6 +56,24 @@ export class GroupsController {
     const preview = this.groupsService.previewSchedule(dto);
     return {
       message: 'Schedule preview generated successfully',
+      data: preview,
+    };
+  }
+
+  @Post('preview-ela-schedule')
+  @Roles(UserRole.ADMIN)
+  @ApiOperation({
+    summary:
+      'Validate and preview ELA_CHIT per-cycle schedule without database writes (Admin only)',
+  })
+  @ApiResponse({ status: 201, description: 'Ela Chit schedule preview validated successfully' })
+  previewElaSchedule(@Body() dto: PreviewElaScheduleDto): {
+    message: string;
+    data: ElaSchedulePreviewView;
+  } {
+    const preview = this.groupsService.previewElaSchedule(dto);
+    return {
+      message: 'Ela Chit schedule preview generated successfully',
       data: preview,
     };
   }

@@ -1,5 +1,7 @@
 import { ApiProperty, ApiPropertyOptional } from '@nestjs/swagger';
+import { Type } from 'class-transformer';
 import {
+  IsArray,
   IsEnum,
   IsInt,
   IsNotEmpty,
@@ -10,8 +12,14 @@ import {
   MaxLength,
   Min,
   MinLength,
+  ValidateNested,
 } from 'class-validator';
-import { GroupType } from '@/modules/groups/enums/group-type.enum';
+import { ElaCycleDto } from '@/modules/groups/dto/preview-ela-schedule.dto';
+import {
+  ElaCollectionFrequency,
+  ElaScheduleMode,
+  GroupType,
+} from '@/modules/groups/enums/group-type.enum';
 
 export class CreateGroupDto {
   @ApiPropertyOptional({
@@ -98,4 +106,30 @@ export class CreateGroupDto {
   @Min(1)
   @Max(28)
   dueDay!: number;
+
+  @ApiPropertyOptional({ enum: ElaCollectionFrequency })
+  @IsOptional()
+  @IsEnum(ElaCollectionFrequency)
+  collectionFrequency?: ElaCollectionFrequency;
+
+  @ApiPropertyOptional({ enum: ElaScheduleMode })
+  @IsOptional()
+  @IsEnum(ElaScheduleMode)
+  scheduleMode?: ElaScheduleMode;
+
+  @ApiPropertyOptional({ example: 'PLAN_A_12M_5000' })
+  @IsOptional()
+  @IsString()
+  @MaxLength(60)
+  templateKey?: string;
+
+  @ApiPropertyOptional({
+    type: [ElaCycleDto],
+    description: 'Required per-cycle contribution and payout schedule for ELA_CHIT drafts.',
+  })
+  @IsOptional()
+  @IsArray()
+  @ValidateNested({ each: true })
+  @Type(() => ElaCycleDto)
+  elaCycles?: ElaCycleDto[];
 }

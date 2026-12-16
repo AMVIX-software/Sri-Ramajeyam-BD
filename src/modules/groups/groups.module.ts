@@ -1,6 +1,7 @@
 import { Module } from '@nestjs/common';
 import { MongooseModule } from '@nestjs/mongoose';
 import { Counter, CounterSchema } from '@/common/schemas/counter.schema';
+import { AuditModule } from '@/modules/audit/audit.module';
 import { BorrowingsModule } from '@/modules/borrowings/borrowings.module';
 import { Enrollment, EnrollmentSchema } from '@/modules/enrollments/schemas/enrollment.schema';
 import { FundReservationsModule } from '@/modules/fund-reservations/fund-reservations.module';
@@ -12,6 +13,7 @@ import { Member, MemberSchema } from '@/modules/members/schemas/member.schema';
 
 @Module({
   imports: [
+    AuditModule,
     LedgerModule,
     FundReservationsModule,
     BorrowingsModule,
