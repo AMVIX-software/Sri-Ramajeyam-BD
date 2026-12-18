@@ -20,6 +20,7 @@ export interface RecordAuditInput {
   enrollmentId?: string | null;
   reason?: string | null;
   requestId?: string | null;
+  affectedMemberIds?: string[];
   beforeState?: Record<string, unknown> | null;
   afterState?: Record<string, unknown> | null;
 }
@@ -84,6 +85,7 @@ export class AuditService {
       groupId: input.groupId ?? null,
       termId: input.termId ?? null,
       enrollmentId: input.enrollmentId ?? null,
+      affectedMemberIds: input.affectedMemberIds,
       afterState: input.afterState ?? null,
     });
 

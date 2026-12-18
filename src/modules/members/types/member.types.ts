@@ -46,6 +46,22 @@ export interface MemberGroupSummaryItem {
   enrollments: MemberGroupEnrollmentItem[];
 }
 
+export interface MemberSearchItem {
+  id: string;
+  memberCode: string;
+  name: string;
+  phoneNumber: string;
+  status: MemberStatus;
+  existingGroupEnrollmentCount: number;
+}
+
+export interface MemberSearchPage {
+  items: MemberSearchItem[];
+  nextCursor: string | null;
+  hasMore: boolean;
+  limit: number;
+}
+
 export interface MemberDetailsView extends SafeMember {
   distinctGroupCount: number;
   totalEnrollments: number;

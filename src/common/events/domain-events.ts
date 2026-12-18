@@ -5,7 +5,12 @@ import { afterCommit } from '@/common/utils/transaction.util';
 /** Events for workflows that do not write an audit record of their own. */
 export enum DomainEventAction {
   REGULAR_ENROLLMENT_CREATED = 'REGULAR_ENROLLMENT_CREATED',
+  REGULAR_ENROLLMENTS_BULK_CREATED = 'REGULAR_ENROLLMENTS_BULK_CREATED',
   REGULAR_GROUP_ACTIVATED = 'REGULAR_GROUP_ACTIVATED',
+  MEMBER_CREATED = 'MEMBER_CREATED',
+  MEMBER_UPDATED = 'MEMBER_UPDATED',
+  AUTH_SESSION_REVOKED = 'AUTH_SESSION_REVOKED',
+  AUTH_USER_SESSIONS_REVOKED = 'AUTH_USER_SESSIONS_REVOKED',
 }
 
 /**
@@ -22,6 +27,7 @@ export interface DomainEvent {
   termId?: string | null;
   enrollmentId?: string | null;
   memberId?: string | null;
+  affectedMemberIds?: string[];
   afterState?: Record<string, unknown> | null;
 }
 

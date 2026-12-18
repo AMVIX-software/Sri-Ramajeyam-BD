@@ -1,4 +1,4 @@
-import { BadRequestException, Injectable } from '@nestjs/common';
+import { BadRequestException, Injectable, Optional } from '@nestjs/common';
 import { InjectModel } from '@nestjs/mongoose';
 import { Model, Types } from 'mongoose';
 import {
@@ -149,9 +149,40 @@ import {
 import { PayoutRecordStatus } from '@/modules/payouts/enums/payout.enum';
 import { Payout, PayoutDocument } from '@/modules/payouts/schemas/payout.schema';
 import { TrendGranularity } from '@/modules/reports/enums/report.enum';
+import { DashboardSnapshotService } from '@/modules/reports/services/dashboard-snapshot.service';
 import { ReportingFoundationService } from '@/modules/reports/services/reporting-foundation.service';
-import { ReportEnvelope } from '@/modules/reports/types/report-metadata.types';
+import { ReportEnvelope, ResolvedDateWindow } from '@/modules/reports/types/report-metadata.types';
 import { addIsoDays, enumerateTrendBuckets } from '@/modules/reports/utils/reporting.util';
+
+export interface AdminDashboardGroupOption {
+  id: string;
+  groupCode: string;
+  name: string;
+  type: GroupType;
+  status: GroupStatus;
+}
+
+export interface AdminDashboardOverview {
+  version: number;
+  generatedAt: string;
+  asOfDate: string;
+  filters: Record<string, unknown>;
+  groupOptions: AdminDashboardGroupOption[];
+  operationalSummary: ReportEnvelope;
+  financialSummary: ReportEnvelope;
+  collectionTrends: ReportEnvelope;
+  cashFlowTrends: ReportEnvelope;
+  incomeExpenseTrends: ReportEnvelope;
+  actionItems: ReportEnvelope;
+  recentTransactions: ReportEnvelope;
+}
+
+interface PreResolvedAdminContext {
+  window: ResolvedDateWindow;
+  groupIds: Types.ObjectId[];
+  groups: GroupDocument[];
+  groupMap: Map<string, GroupDocument>;
+}
 
 @Injectable()
 export class AdminDashboardService {
@@ -215,38 +246,274 @@ export class AdminDashboardService {
     private readonly fcEarlyExitModel: Model<FundChitEarlyExitRequestDocument>,
     @InjectModel(FundChitExpense.name)
     private readonly fcExpenseModel: Model<FundChitExpenseDocument>,
+    @Optional() private readonly snapshotService?: DashboardSnapshotService,
   ) {}
 
-  async getOperationalSummary(query: DashboardQueryDto): Promise<ReportEnvelope> {
+  /**
+   * Consolidated single-request Admin Dashboard snapshot.
+   * Resolves matching groups once and executes all section aggregations in parallel under a shared cutoff.
+   */
+  async getAdminOverview(query: DashboardQueryDto): Promise<AdminDashboardOverview> {
     const window = this.foundation.resolveWindow(query);
-    const { groupIds } = await this.foundation.resolveMatchingGroupIds(query);
+    const matching = await this.foundation.resolveMatchingGroupIds(query);
+    const preResolved: PreResolvedAdminContext = {
+      window,
+      groupIds: matching.groupIds,
+      groups: matching.groups,
+      groupMap: matching.groupMap,
+    };
+
+    const actionItemsQuery: DashboardQueryDto = {
+      groupType: query.groupType,
+      groupId: query.groupId,
+      limit: 10,
+    };
+    const recentTxQuery: DashboardQueryDto = {
+      groupType: query.groupType,
+      groupId: query.groupId,
+      datePreset: query.datePreset,
+      fromDate: query.fromDate,
+      toDate: query.toDate,
+      asOfDate: query.asOfDate,
+      financialYear: query.financialYear,
+      limit: 8,
+    };
 
     const [
-      members,
-      regularGroups,
-      fcGroups,
-      fcTerms,
-      regEnrollments,
-      fcEnrollments,
-      payoutRequests,
-      fcRequests,
-      regMaturity,
-      fcMaturity,
+      version,
+      allGroupsForDropdown,
+      operationalSummary,
+      financialSummary,
+      collectionTrends,
+      cashFlowTrends,
+      incomeExpenseTrends,
+      actionItems,
+      recentTransactions,
+    ] = await Promise.all([
+      this.snapshotService ? this.snapshotService.getVersion() : Promise.resolve(1),
+      this.groupModel
+        .find({}, { _id: 1, groupCode: 1, name: 1, type: 1, status: 1 })
+        .sort({ createdAt: -1 })
+        .limit(200)
+        .lean()
+        .exec(),
+      this.getOperationalSummary(query, preResolved),
+      this.getFinancialSummary(query, preResolved),
+      this.getCollectionTrends(query, preResolved),
+      this.getCashFlowTrends(query, preResolved),
+      this.getIncomeExpenseTrends(query, preResolved),
+      this.getActionItems(actionItemsQuery, preResolved),
+      this.getRecentTransactions(recentTxQuery, preResolved),
+    ]);
+
+    return {
+      version,
+      generatedAt: this.foundation.clock.getNow().toISOString(),
+      asOfDate: window.asOfDate,
+      filters: {
+        groupType: query.groupType ?? 'ALL',
+        groupId: query.groupId ?? null,
+        datePreset: query.datePreset ?? 'ALL_TIME',
+        granularity: query.granularity ?? TrendGranularity.MONTHLY,
+      },
+      groupOptions: allGroupsForDropdown.map((g) => ({
+        id: g._id.toString(),
+        groupCode: g.groupCode,
+        name: g.name,
+        type: g.type,
+        status: g.status,
+      })),
+      operationalSummary,
+      financialSummary,
+      collectionTrends,
+      cashFlowTrends,
+      incomeExpenseTrends,
+      actionItems,
+      recentTransactions,
+    };
+  }
+
+  async getOperationalSummary(
+    query: DashboardQueryDto,
+    preResolved?: PreResolvedAdminContext,
+  ): Promise<ReportEnvelope> {
+    const window = preResolved?.window ?? this.foundation.resolveWindow(query);
+    const { groupIds } = preResolved ?? (await this.foundation.resolveMatchingGroupIds(query));
+
+    const [
+      memberAgg,
+      regularGroupsAgg,
+      fcGroupsCount,
+      fcTermsAgg,
+      regEnrollAgg,
+      fcEnrollAgg,
+      payoutRequestAgg,
+      fcRequestAgg,
+      regMaturityAgg,
+      fcMaturityAgg,
       fcOblReviews,
       fcCalcs,
       fcExpenses,
       fcEarlyExits,
     ] = await Promise.all([
-      this.memberModel.find({}, { status: 1, userId: 1 }).exec(),
-      this.groupModel.find({ _id: { $in: groupIds }, type: GroupType.FIXED_CHIT }).exec(),
-      this.fcGroupModel.find({ _id: { $in: groupIds } }).exec(),
-      this.fcTermModel.find({ groupId: { $in: groupIds } }).exec(),
-      this.enrollmentModel.find({ groupId: { $in: groupIds } }).exec(),
-      this.fcEnrollmentModel.find({ groupId: { $in: groupIds } }).exec(),
-      this.payoutRequestModel.find({ groupId: { $in: groupIds } }).exec(),
-      this.fcRequestModel.find({ groupId: { $in: groupIds } }).exec(),
-      this.maturityModel.find({ groupId: { $in: groupIds } }).exec(),
-      this.fcSettlementModel.find({ groupId: { $in: groupIds } }).exec(),
+      this.memberModel
+        .aggregate<{
+          total: number;
+          active: number;
+          withLogin: number;
+        }>([
+          {
+            $group: {
+              _id: null,
+              total: { $sum: 1 },
+              active: { $sum: { $cond: [{ $eq: ['$status', MemberStatus.ACTIVE] }, 1, 0] } },
+              withLogin: { $sum: { $cond: [{ $ne: ['$userId', null] }, 1, 0] } },
+            },
+          },
+        ])
+        .exec(),
+      this.groupModel
+        .aggregate<{ _id: GroupStatus; count: number }>([
+          { $match: { _id: { $in: groupIds }, type: GroupType.FIXED_CHIT } },
+          { $group: { _id: '$status', count: { $sum: 1 } } },
+        ])
+        .exec(),
+      this.fcGroupModel.countDocuments({ _id: { $in: groupIds } }).exec(),
+      this.fcTermModel
+        .aggregate<{ _id: FundChitTermStatus; count: number }>([
+          { $match: { groupId: { $in: groupIds } } },
+          { $group: { _id: '$status', count: { $sum: 1 } } },
+        ])
+        .exec(),
+      this.enrollmentModel
+        .aggregate<{
+          counts: Array<{ total: number; active: number }>;
+          members: Array<{ _id: Types.ObjectId }>;
+        }>([
+          { $match: { groupId: { $in: groupIds } } },
+          {
+            $facet: {
+              counts: [
+                {
+                  $group: {
+                    _id: null,
+                    total: { $sum: 1 },
+                    active: {
+                      $sum: { $cond: [{ $eq: ['$status', EnrollmentStatus.ACTIVE] }, 1, 0] },
+                    },
+                  },
+                },
+              ],
+              members: [
+                { $match: { status: { $ne: EnrollmentStatus.CANCELLED } } },
+                { $group: { _id: '$memberId' } },
+              ],
+            },
+          },
+        ])
+        .exec(),
+      this.fcEnrollmentModel
+        .aggregate<{
+          counts: Array<{ total: number; active: number }>;
+          members: Array<{ _id: Types.ObjectId }>;
+        }>([
+          { $match: { groupId: { $in: groupIds } } },
+          {
+            $facet: {
+              counts: [
+                {
+                  $group: {
+                    _id: null,
+                    total: { $sum: 1 },
+                    active: {
+                      $sum: {
+                        $cond: [{ $eq: ['$status', FundChitEnrollmentStatus.ACTIVE] }, 1, 0],
+                      },
+                    },
+                  },
+                },
+              ],
+              members: [
+                { $match: { status: { $ne: FundChitEnrollmentStatus.CANCELLED } } },
+                { $group: { _id: '$memberId' } },
+              ],
+            },
+          },
+        ])
+        .exec(),
+      this.payoutRequestModel
+        .countDocuments({
+          groupId: { $in: groupIds },
+          status: {
+            $in: [
+              PayoutRequestStatus.PENDING,
+              PayoutRequestStatus.APPROVED,
+              PayoutRequestStatus.AWAITING_FUNDS,
+              PayoutRequestStatus.RESERVED,
+            ],
+          },
+        })
+        .exec(),
+      this.fcRequestModel
+        .countDocuments({
+          groupId: { $in: groupIds },
+          status: {
+            $in: [
+              FundRequestStatus.PENDING,
+              FundRequestStatus.UNDER_REVIEW,
+              FundRequestStatus.PROPOSED,
+              FundRequestStatus.AWAITING_MEMBER_ACCEPTANCE,
+              FundRequestStatus.ACCEPTED,
+              FundRequestStatus.APPROVED,
+              FundRequestStatus.AWAITING_FUNDS,
+            ],
+          },
+        })
+        .exec(),
+      this.maturityModel
+        .aggregate<{ _id: null; pending: number; reviewRequired: number }>([
+          { $match: { groupId: { $in: groupIds } } },
+          {
+            $group: {
+              _id: null,
+              pending: {
+                $sum: {
+                  $cond: [
+                    { $ne: ['$disbursementStatus', MaturityDisbursementStatus.DISBURSED] },
+                    1,
+                    0,
+                  ],
+                },
+              },
+              reviewRequired: {
+                $sum: {
+                  $cond: [{ $eq: ['$reviewStatus', MaturityReviewStatus.REVIEW_REQUIRED] }, 1, 0],
+                },
+              },
+            },
+          },
+        ])
+        .exec(),
+      this.fcSettlementModel
+        .aggregate<{ _id: null; pending: number; reviewRequired: number }>([
+          { $match: { groupId: { $in: groupIds } } },
+          {
+            $group: {
+              _id: null,
+              pending: {
+                $sum: {
+                  $cond: [{ $ne: ['$settlementStatus', FundChitSettlementStatus.SETTLED] }, 1, 0],
+                },
+              },
+              reviewRequired: {
+                $sum: {
+                  $cond: [{ $eq: ['$reviewStatus', LateReviewStatus.REVIEW_REQUIRED] }, 1, 0],
+                },
+              },
+            },
+          },
+        ])
+        .exec(),
       this.fcObligationModel
         .countDocuments({
           groupId: { $in: groupIds },
@@ -274,81 +541,53 @@ export class AdminDashboardService {
     ]);
 
     const distinctMemberIds = new Set<string>();
-    for (const e of regEnrollments) {
-      if (e.status !== EnrollmentStatus.CANCELLED) {
-        distinctMemberIds.add(e.memberId.toString());
-      }
+    for (const m of regEnrollAgg[0]?.members ?? []) {
+      distinctMemberIds.add(m._id.toString());
     }
-    for (const e of fcEnrollments) {
-      if (e.status !== FundChitEnrollmentStatus.CANCELLED) {
-        distinctMemberIds.add(e.memberId.toString());
-      }
+    for (const m of fcEnrollAgg[0]?.members ?? []) {
+      distinctMemberIds.add(m._id.toString());
     }
 
-    const activeRegEnrollments = regEnrollments.filter((e) => e.status === EnrollmentStatus.ACTIVE);
-    const activeFcEnrollments = fcEnrollments.filter(
-      (e) => e.status === FundChitEnrollmentStatus.ACTIVE,
-    );
+    const memStats = memberAgg[0] ?? { total: 0, active: 0, withLogin: 0 };
+    const regGroupCountByStatus = new Map(regularGroupsAgg.map((r) => [r._id, r.count]));
+    const totalRegularChitGroups = regularGroupsAgg.reduce((s, r) => s + r.count, 0);
+    const fcTermCountByStatus = new Map(fcTermsAgg.map((t) => [t._id, t.count]));
 
-    const pendingPayoutRequests = payoutRequests.filter((p) =>
-      [
-        PayoutRequestStatus.PENDING,
-        PayoutRequestStatus.APPROVED,
-        PayoutRequestStatus.AWAITING_FUNDS,
-        PayoutRequestStatus.RESERVED,
-      ].includes(p.status),
-    ).length;
-
-    const pendingFundRequests = fcRequests.filter((r) =>
-      [
-        FundRequestStatus.PENDING,
-        FundRequestStatus.UNDER_REVIEW,
-        FundRequestStatus.PROPOSED,
-        FundRequestStatus.AWAITING_MEMBER_ACCEPTANCE,
-        FundRequestStatus.ACCEPTED,
-        FundRequestStatus.APPROVED,
-        FundRequestStatus.AWAITING_FUNDS,
-      ].includes(r.status),
-    ).length;
-
-    const pendingRegMaturity = regMaturity.filter(
-      (m) => m.disbursementStatus !== MaturityDisbursementStatus.DISBURSED,
-    ).length;
-    const pendingFcMaturity = fcMaturity.filter(
-      (s) => s.settlementStatus !== FundChitSettlementStatus.SETTLED,
-    ).length;
-
-    const pendingMaturityReviews =
-      regMaturity.filter((m) => m.reviewStatus === MaturityReviewStatus.REVIEW_REQUIRED).length +
-      fcMaturity.filter((s) => s.reviewStatus === LateReviewStatus.REVIEW_REQUIRED).length;
+    const regCounts = regEnrollAgg[0]?.counts[0] ?? { total: 0, active: 0 };
+    const fcCounts = fcEnrollAgg[0]?.counts[0] ?? { total: 0, active: 0 };
+    const regMat = regMaturityAgg[0] ?? { pending: 0, reviewRequired: 0 };
+    const fcMat = fcMaturityAgg[0] ?? { pending: 0, reviewRequired: 0 };
 
     const summary = {
-      totalRegisteredMembers: members.length,
-      activeMembers: members.filter((m) => m.status === MemberStatus.ACTIVE).length,
-      inactiveMembers: members.filter((m) => m.status !== MemberStatus.ACTIVE).length,
-      membersWithLoginAccess: members.filter((m) => m.userId !== null).length,
+      totalRegisteredMembers: memStats.total,
+      activeMembers: memStats.active,
+      inactiveMembers: Math.max(0, memStats.total - memStats.active),
+      membersWithLoginAccess: memStats.withLogin,
       totalDistinctEnrolledMembers: distinctMemberIds.size,
-      totalRegularChitGroups: regularGroups.length,
-      activeRegularChitGroups: regularGroups.filter((g) => g.status === GroupStatus.ACTIVE).length,
-      totalFundChitGroups: fcGroups.length,
-      activeFundChitTerms: fcTerms.filter((t) => t.status === FundChitTermStatus.ACTIVE).length,
-      maturedTerms: fcTerms.filter((t) => t.status === FundChitTermStatus.MATURED).length,
-      financiallyClosedTerms: fcTerms.filter(
-        (t) => t.status === FundChitTermStatus.FINANCIALLY_CLOSED,
-      ).length,
-      totalEnrollments: regEnrollments.length + fcEnrollments.length,
-      activeEnrollments: activeRegEnrollments.length + activeFcEnrollments.length,
+      totalRegularChitGroups,
+      activeRegularChitGroups: regGroupCountByStatus.get(GroupStatus.ACTIVE) ?? 0,
+      totalFundChitGroups: fcGroupsCount,
+      activeFundChitTerms: fcTermCountByStatus.get(FundChitTermStatus.ACTIVE) ?? 0,
+      maturedTerms: fcTermCountByStatus.get(FundChitTermStatus.MATURED) ?? 0,
+      financiallyClosedTerms: fcTermCountByStatus.get(FundChitTermStatus.FINANCIALLY_CLOSED) ?? 0,
+      totalEnrollments: regCounts.total + fcCounts.total,
+      activeEnrollments: regCounts.active + fcCounts.active,
       enrollmentBreakdown: {
-        regularChitTotal: regEnrollments.length,
-        regularChitActive: activeRegEnrollments.length,
-        fundChitTotal: fcEnrollments.length,
-        fundChitActive: activeFcEnrollments.length,
+        regularChitTotal: regCounts.total,
+        regularChitActive: regCounts.active,
+        fundChitTotal: fcCounts.total,
+        fundChitActive: fcCounts.active,
       },
-      pendingPayoutRequests,
-      pendingFundRequests,
-      pendingMaturitySettlements: pendingRegMaturity + pendingFcMaturity,
+      pendingPayoutRequests: payoutRequestAgg,
+      pendingFundRequests: fcRequestAgg,
+      pendingMaturitySettlements: regMat.pending + fcMat.pending,
       pendingFinancialReviews:
-        fcOblReviews + fcCalcs + fcExpenses + fcEarlyExits + pendingMaturityReviews,
+        fcOblReviews +
+        fcCalcs +
+        fcExpenses +
+        fcEarlyExits +
+        regMat.reviewRequired +
+        fcMat.reviewRequired,
     };
 
     return this.foundation.envelope({
@@ -360,39 +599,45 @@ export class AdminDashboardService {
     });
   }
 
-  async getFinancialSummary(query: DashboardQueryDto): Promise<ReportEnvelope> {
-    const window = this.foundation.resolveWindow(query);
+  async getFinancialSummary(
+    query: DashboardQueryDto,
+    preResolved?: PreResolvedAdminContext,
+  ): Promise<ReportEnvelope> {
+    const window = preResolved?.window ?? this.foundation.resolveWindow(query);
     const todayIst = this.foundation.clock.getTodayIstIsoDate();
     const currentMonthYm = todayIst.slice(0, 7);
-    const { groupIds } = await this.foundation.resolveMatchingGroupIds(query);
+    const { groupIds } = preResolved ?? (await this.foundation.resolveMatchingGroupIds(query));
 
     const warnings: string[] = [
       'Chart of accounts uses provisional operational cash-clearing classifications; CASH_BANK combines cash and bank into one ledger account.',
     ];
 
     const openingCutoff = window.fromDate ? addIsoDays(window.fromDate, -1) : null;
+    const isHistoricalCutoff = window.asOfDate < todayIst;
+    const useLiveReserved = window.asOfDate >= todayIst;
 
     const [
       openingLedger,
       periodLedger,
       closingLedger,
-      reservations,
-      regPaymentsToday,
-      fcPaymentsToday,
-      fcIntToday,
-      fcPenToday,
-      regPaymentsMonth,
-      fcPaymentsMonth,
-      fcIntMonth,
-      fcPenMonth,
-      regObls,
-      fcObls,
-      fcPenalties,
-      fcAgreements,
-      borrowings,
-      borrowingDues,
-      regMaturities,
-      fcSettlements,
+      activeReservedSum,
+      historicalReservations,
+      regPaymentsTodaySum,
+      fcPaymentsTodaySum,
+      fcIntTodaySum,
+      fcPenTodaySum,
+      regPaymentsMonthSum,
+      fcPaymentsMonthSum,
+      fcIntMonthSum,
+      fcPenMonthSum,
+      regOblsSum,
+      fcOblsSum,
+      fcPenaltiesSum,
+      fcAgreementsSum,
+      borrowingsSum,
+      borrowingDuesSum,
+      regMaturitiesSum,
+      fcSettlementsSum,
     ] = await Promise.all([
       openingCutoff
         ? this.foundation.aggregateLedgerAsOf({
@@ -415,103 +660,145 @@ export class AdminDashboardService {
         termId: query.termId,
         excludeInterGroupEliminations: !query.groupId,
       }),
-      this.reservationModel.find({ groupId: { $in: groupIds } }).exec(),
-      this.paymentModel
-        .find(
-          { groupId: { $in: groupIds }, paymentDate: todayIst, status: PaymentStatus.CONFIRMED },
-          { receivedAmountPaise: 1 },
-        )
-        .exec(),
-      this.fcPaymentModel
-        .find(
-          { groupId: { $in: groupIds }, paymentDate: todayIst, status: PaymentStatus.CONFIRMED },
-          { receivedAmountPaise: 1 },
-        )
-        .exec(),
-      this.fcInterestPayModel
-        .find({ groupId: { $in: groupIds }, paymentDate: todayIst }, { paidAmountPaise: 1 })
-        .exec(),
-      this.fcPenaltyPayModel
-        .find({ groupId: { $in: groupIds }, paymentDate: todayIst }, { receivedAmountPaise: 1 })
-        .exec(),
-      this.paymentModel
-        .find(
-          {
-            groupId: { $in: groupIds },
-            paymentDate: { $gte: `${currentMonthYm}-01`, $lte: `${currentMonthYm}-31` },
-            status: PaymentStatus.CONFIRMED,
-          },
-          { receivedAmountPaise: 1 },
-        )
-        .exec(),
-      this.fcPaymentModel
-        .find(
-          {
-            groupId: { $in: groupIds },
-            paymentDate: { $gte: `${currentMonthYm}-01`, $lte: `${currentMonthYm}-31` },
-            status: PaymentStatus.CONFIRMED,
-          },
-          { receivedAmountPaise: 1 },
-        )
-        .exec(),
-      this.fcInterestPayModel
-        .find(
-          {
-            groupId: { $in: groupIds },
-            paymentDate: { $gte: `${currentMonthYm}-01`, $lte: `${currentMonthYm}-31` },
-          },
-          { paidAmountPaise: 1 },
-        )
-        .exec(),
-      this.fcPenaltyPayModel
-        .find(
-          {
-            groupId: { $in: groupIds },
-            paymentDate: { $gte: `${currentMonthYm}-01`, $lte: `${currentMonthYm}-31` },
-          },
-          { receivedAmountPaise: 1 },
-        )
-        .exec(),
-      this.obligationModel
-        .find({ groupId: { $in: groupIds } }, { totalDuePaise: 1, paidAmountPaise: 1 })
-        .exec(),
-      this.fcObligationModel
-        .find({ groupId: { $in: groupIds } }, { outstandingAmountPaise: 1 })
-        .exec(),
-      this.fcPenaltyModel
-        .find(
-          { groupId: { $in: groupIds }, status: { $ne: PenaltyStatus.WAIVED } },
-          { outstandingPenaltyAmountPaise: 1 },
-        )
-        .exec(),
-      this.fcAgreementModel
-        .find({ groupId: { $in: groupIds } }, { outstandingPrincipalPaise: 1 })
-        .exec(),
-      this.borrowingModel
-        .find({
-          borrowingGroupId: { $in: groupIds },
-          sourceType: BorrowingSourceType.EXTERNAL,
-          agreementStatus: { $ne: BorrowingAgreementStatus.CANCELLED },
-        })
-        .exec(),
-      this.borrowingInterestDueModel
-        .find({
-          borrowingGroupId: { $in: groupIds },
-          sourceType: BorrowingSourceType.EXTERNAL,
-        })
-        .exec(),
-      this.maturityModel
-        .find({
+      useLiveReserved
+        ? this.aggregateSum(
+            this.reservationModel,
+            { groupId: { $in: groupIds }, status: FundReservationStatus.ACTIVE },
+            '$reservedAmountPaise',
+          )
+        : Promise.resolve(0),
+      useLiveReserved
+        ? Promise.resolve([])
+        : this.reservationModel
+            .find(
+              { groupId: { $in: groupIds } },
+              {
+                reservedAmountPaise: 1,
+                reservedAt: 1,
+                releasedAt: 1,
+                consumedAt: 1,
+                lastAdjustedAt: 1,
+              },
+            )
+            .lean()
+            .exec(),
+      this.aggregateSum(
+        this.paymentModel,
+        { groupId: { $in: groupIds }, paymentDate: todayIst, status: PaymentStatus.CONFIRMED },
+        '$receivedAmountPaise',
+      ),
+      this.aggregateSum(
+        this.fcPaymentModel,
+        { groupId: { $in: groupIds }, paymentDate: todayIst, status: PaymentStatus.CONFIRMED },
+        '$receivedAmountPaise',
+      ),
+      this.aggregateSum(
+        this.fcInterestPayModel,
+        { groupId: { $in: groupIds }, paymentDate: todayIst },
+        '$paidAmountPaise',
+      ),
+      this.aggregateSum(
+        this.fcPenaltyPayModel,
+        { groupId: { $in: groupIds }, paymentDate: todayIst },
+        '$receivedAmountPaise',
+      ),
+      this.aggregateSum(
+        this.paymentModel,
+        {
           groupId: { $in: groupIds },
-          disbursementStatus: { $ne: MaturityDisbursementStatus.DISBURSED },
-        })
-        .exec(),
-      this.fcSettlementModel
-        .find({
+          paymentDate: { $gte: `${currentMonthYm}-01`, $lte: `${currentMonthYm}-31` },
+          status: PaymentStatus.CONFIRMED,
+        },
+        '$receivedAmountPaise',
+      ),
+      this.aggregateSum(
+        this.fcPaymentModel,
+        {
           groupId: { $in: groupIds },
-          settlementStatus: { $ne: FundChitSettlementStatus.SETTLED },
-        })
-        .exec(),
+          paymentDate: { $gte: `${currentMonthYm}-01`, $lte: `${currentMonthYm}-31` },
+          status: PaymentStatus.CONFIRMED,
+        },
+        '$receivedAmountPaise',
+      ),
+      this.aggregateSum(
+        this.fcInterestPayModel,
+        {
+          groupId: { $in: groupIds },
+          paymentDate: { $gte: `${currentMonthYm}-01`, $lte: `${currentMonthYm}-31` },
+        },
+        '$paidAmountPaise',
+      ),
+      this.aggregateSum(
+        this.fcPenaltyPayModel,
+        {
+          groupId: { $in: groupIds },
+          paymentDate: { $gte: `${currentMonthYm}-01`, $lte: `${currentMonthYm}-31` },
+        },
+        '$receivedAmountPaise',
+      ),
+      this.aggregateSum(
+        this.obligationModel,
+        { groupId: { $in: groupIds } },
+        { $max: [0, { $subtract: ['$totalDuePaise', '$paidAmountPaise'] }] },
+      ),
+      this.aggregateSum(
+        this.fcObligationModel,
+        { groupId: { $in: groupIds } },
+        '$outstandingAmountPaise',
+      ),
+      this.aggregateSum(
+        this.fcPenaltyModel,
+        { groupId: { $in: groupIds }, status: { $ne: PenaltyStatus.WAIVED } },
+        '$outstandingPenaltyAmountPaise',
+      ),
+      isHistoricalCutoff
+        ? Promise.resolve(0)
+        : this.aggregateSum(
+            this.fcAgreementModel,
+            { groupId: { $in: groupIds } },
+            '$outstandingPrincipalPaise',
+          ),
+      isHistoricalCutoff
+        ? Promise.resolve(0)
+        : this.aggregateSum(
+            this.borrowingModel,
+            {
+              borrowingGroupId: { $in: groupIds },
+              sourceType: BorrowingSourceType.EXTERNAL,
+              agreementStatus: { $ne: BorrowingAgreementStatus.CANCELLED },
+            },
+            '$outstandingPrincipalPaise',
+          ),
+      isHistoricalCutoff
+        ? Promise.resolve(0)
+        : this.aggregateSum(
+            this.borrowingInterestDueModel,
+            {
+              borrowingGroupId: { $in: groupIds },
+              sourceType: BorrowingSourceType.EXTERNAL,
+            },
+            '$interestOutstandingPaise',
+          ),
+      isHistoricalCutoff
+        ? Promise.resolve(0)
+        : this.aggregateSum(
+            this.maturityModel,
+            {
+              groupId: { $in: groupIds },
+              disbursementStatus: { $ne: MaturityDisbursementStatus.DISBURSED },
+            },
+            '$grossEntitlementPaise',
+          ),
+      isHistoricalCutoff
+        ? Promise.resolve(0)
+        : this.aggregateSum(
+            this.fcSettlementModel,
+            {
+              groupId: { $in: groupIds },
+              settlementStatus: { $ne: FundChitSettlementStatus.SETTLED },
+            },
+            '$pendingSettlementPaise',
+          ),
     ]);
 
     const openingCashBalancePaise = openingLedger
@@ -520,21 +807,16 @@ export class AdminDashboardService {
     const closingCashBalancePaise =
       closingLedger.cashInflowsPaise - closingLedger.cashOutflowsPaise;
 
-    // Reserved funds: active if asOfDate >= todayIst; reconstructed if historical cutoff
-    let reservedFundsPaise = 0;
-    if (window.asOfDate >= todayIst) {
-      reservedFundsPaise = reservations
-        .filter((r) => r.status === FundReservationStatus.ACTIVE)
-        .reduce((s, r) => s + r.reservedAmountPaise, 0);
-    } else {
+    let reservedFundsPaise = activeReservedSum;
+    if (!useLiveReserved) {
       const cutoffEnd = new Date(`${window.asOfDate}T23:59:59.999+05:30`);
-      const hadAdjustments = reservations.some((r) => r.lastAdjustedAt !== null);
+      const hadAdjustments = historicalReservations.some((r) => r.lastAdjustedAt !== null);
       if (hadAdjustments) {
         warnings.push(
           `Historical reserved funds as of ${window.asOfDate} reflect latest adjusted reservation amounts because historical reservation adjustment deltas are not separately journaled.`,
         );
       }
-      reservedFundsPaise = reservations
+      reservedFundsPaise = historicalReservations
         .filter(
           (r) =>
             r.reservedAt <= cutoffEnd &&
@@ -549,7 +831,6 @@ export class AdminDashboardService {
     const txCash = (t: LedgerTransactionType): { inflowsPaise: number; outflowsPaise: number } =>
       periodLedger.byTxTypeCash.get(t) ?? { inflowsPaise: 0, outflowsPaise: 0 };
 
-    // Regular chit collections net of reversals
     const regularChitCollectionsPaise =
       txCash(LedgerTransactionType.MEMBER_PAYMENT_COLLECTION).inflowsPaise -
       txCash(LedgerTransactionType.MEMBER_PAYMENT_REVERSAL).outflowsPaise;
@@ -587,16 +868,10 @@ export class AdminDashboardService {
       txCash(LedgerTransactionType.FUND_CHIT_SETTLEMENT_PAYMENT).outflowsPaise;
 
     const todaysActualCollectionsPaise =
-      regPaymentsToday.reduce((s, p) => s + p.receivedAmountPaise, 0) +
-      fcPaymentsToday.reduce((s, p) => s + p.receivedAmountPaise, 0) +
-      fcIntToday.reduce((s, p) => s + p.paidAmountPaise, 0) +
-      fcPenToday.reduce((s, p) => s + p.receivedAmountPaise, 0);
+      regPaymentsTodaySum + fcPaymentsTodaySum + fcIntTodaySum + fcPenTodaySum;
 
     const currentMonthActualCollectionsPaise =
-      regPaymentsMonth.reduce((s, p) => s + p.receivedAmountPaise, 0) +
-      fcPaymentsMonth.reduce((s, p) => s + p.receivedAmountPaise, 0) +
-      fcIntMonth.reduce((s, p) => s + p.paidAmountPaise, 0) +
-      fcPenMonth.reduce((s, p) => s + p.receivedAmountPaise, 0);
+      regPaymentsMonthSum + fcPaymentsMonthSum + fcIntMonthSum + fcPenMonthSum;
 
     const accNetCredit = (code: AccountCode): number =>
       periodLedger.byAccount.get(code)?.netCreditMinusDebitPaise ?? 0;
@@ -615,32 +890,26 @@ export class AdminDashboardService {
       recognizedOperatingExpensePaise -
       recognizedMemberBenefitExpensePaise;
 
-    const outstandingMemberDuesPaise =
-      regObls.reduce((s, o) => s + Math.max(0, o.totalDuePaise - o.paidAmountPaise), 0) +
-      fcObls.reduce((s, o) => s + o.outstandingAmountPaise, 0) +
-      fcPenalties.reduce((s, p) => s + p.outstandingPenaltyAmountPaise, 0);
+    const outstandingMemberDuesPaise = regOblsSum + fcOblsSum + fcPenaltiesSum;
 
-    // As-of outstanding balances from ledger when historical date differs from today
-    const isHistoricalCutoff = window.asOfDate < todayIst;
     const outstandingMemberFundPrincipalPaise = isHistoricalCutoff
       ? (closingLedger.byAccount.get(AccountCode.MEMBER_FUND_PRINCIPAL_RECEIVABLE)
           ?.netDebitMinusCreditPaise ?? 0)
-      : fcAgreements.reduce((s, a) => s + a.outstandingPrincipalPaise, 0);
+      : fcAgreementsSum;
 
     const outstandingExternalBorrowingPrincipalPaise = isHistoricalCutoff
       ? (closingLedger.byAccount.get(AccountCode.EXTERNAL_BORROWING_LIABILITY)
           ?.netCreditMinusDebitPaise ?? 0)
-      : borrowings.reduce((s, b) => s + b.outstandingPrincipalPaise, 0);
+      : borrowingsSum;
 
     const outstandingBorrowingInterestPaise = isHistoricalCutoff
       ? (closingLedger.byAccount.get(AccountCode.INTEREST_PAYABLE)?.netCreditMinusDebitPaise ?? 0)
-      : borrowingDues.reduce((s, d) => s + d.interestOutstandingPaise, 0);
+      : borrowingDuesSum;
 
     const pendingMaturityLiabilitiesPaise = isHistoricalCutoff
       ? (closingLedger.byAccount.get(AccountCode.MEMBER_MATURITY_SETTLEMENT_PAYABLE)
           ?.netCreditMinusDebitPaise ?? 0)
-      : regMaturities.reduce((s, m) => s + m.grossEntitlementPaise, 0) +
-        fcSettlements.reduce((s, st) => s + st.pendingSettlementPaise, 0);
+      : regMaturitiesSum + fcSettlementsSum;
 
     const summary = {
       accountingBasis: 'OPERATIONAL_CASH_CLEARING_AND_ACCRUAL_MANAGEMENT',
@@ -711,10 +980,13 @@ export class AdminDashboardService {
     });
   }
 
-  async getCollectionTrends(query: DashboardQueryDto): Promise<ReportEnvelope> {
-    const window = this.foundation.resolveWindow(query);
+  async getCollectionTrends(
+    query: DashboardQueryDto,
+    preResolved?: PreResolvedAdminContext,
+  ): Promise<ReportEnvelope> {
+    const window = preResolved?.window ?? this.foundation.resolveWindow(query);
     const granularity = query.granularity ?? TrendGranularity.MONTHLY;
-    const { groupIds } = await this.foundation.resolveMatchingGroupIds(query);
+    const { groupIds } = preResolved ?? (await this.foundation.resolveMatchingGroupIds(query));
     const todayIst = this.foundation.clock.getTodayIstIsoDate();
 
     if (granularity === TrendGranularity.CYCLE) {
@@ -727,32 +999,50 @@ export class AdminDashboardService {
       if (query.termId) cycleFilter.termId = new Types.ObjectId(query.termId);
       else cycleFilter.groupId = { $in: groupIds };
 
-      const [cycles, fcObls] = await Promise.all([
-        this.fcCycleModel.find(cycleFilter).sort({ cycleNumber: 1 }).exec(),
+      const [cycles, fcOblAgg] = await Promise.all([
+        this.fcCycleModel
+          .find(cycleFilter, { termId: 1, cycleNumber: 1, collectionDate: 1 })
+          .sort({ cycleNumber: 1 })
+          .lean()
+          .exec(),
         this.fcObligationModel
-          .find(
-            query.termId
-              ? { termId: new Types.ObjectId(query.termId) }
-              : { groupId: { $in: groupIds } },
-          )
+          .aggregate<{
+            _id: { termId: Types.ObjectId; cycleNumber: number };
+            expectedPaise: number;
+            actualPaise: number;
+            outstandingPaise: number;
+          }>([
+            {
+              $match: query.termId
+                ? { termId: new Types.ObjectId(query.termId) }
+                : { groupId: { $in: groupIds } },
+            },
+            {
+              $group: {
+                _id: { termId: '$termId', cycleNumber: '$cycleNumber' },
+                expectedPaise: { $sum: '$scheduledAmountPaise' },
+                actualPaise: { $sum: '$paidAmountPaise' },
+                outstandingPaise: { $sum: '$outstandingAmountPaise' },
+              },
+            },
+          ])
           .exec(),
       ]);
 
+      const oblMap = new Map(
+        fcOblAgg.map((r) => [`${r._id.termId.toString()}:${r._id.cycleNumber}`, r]),
+      );
+
       const series = cycles.map((c) => {
-        const matching = fcObls.filter(
-          (o) => o.termId.equals(c.termId) && o.cycleNumber === c.cycleNumber,
-        );
-        const expectedPaise = matching.reduce((s, o) => s + o.scheduledAmountPaise, 0);
-        const actualPaise = matching.reduce((s, o) => s + o.paidAmountPaise, 0);
-        const outstandingPaise = matching.reduce((s, o) => s + o.outstandingAmountPaise, 0);
+        const agg = oblMap.get(`${c.termId.toString()}:${c.cycleNumber}`);
         return {
           periodKey: `CYCLE-${c.cycleNumber}`,
           label: `Cycle ${c.cycleNumber} (${c.collectionDate})`,
           cycleNumber: c.cycleNumber,
           collectionDate: c.collectionDate,
-          expectedCollectionsPaise: expectedPaise,
-          actualCollectionsPaise: actualPaise,
-          outstandingCollectionsPaise: outstandingPaise,
+          expectedCollectionsPaise: agg?.expectedPaise ?? 0,
+          actualCollectionsPaise: agg?.actualPaise ?? 0,
+          outstandingCollectionsPaise: agg?.outstandingPaise ?? 0,
         };
       });
 
@@ -775,50 +1065,91 @@ export class AdminDashboardService {
     const toDate = window.toDate ?? todayIst;
     const buckets = enumerateTrendBuckets(fromDate, toDate, granularity);
 
-    const [regObls, fcObls, regPays, fcPays] = await Promise.all([
+    const [regOblByDate, fcOblByDate, regPayByDate, fcPayByDate] = await Promise.all([
       this.obligationModel
-        .find({ groupId: { $in: groupIds }, dueDate: { $gte: fromDate, $lte: toDate } })
+        .aggregate<{ _id: string; expected: number; outstanding: number }>([
+          { $match: { groupId: { $in: groupIds }, dueDate: { $gte: fromDate, $lte: toDate } } },
+          {
+            $group: {
+              _id: '$dueDate',
+              expected: { $sum: '$totalDuePaise' },
+              outstanding: {
+                $sum: { $max: [0, { $subtract: ['$totalDuePaise', '$paidAmountPaise'] }] },
+              },
+            },
+          },
+        ])
         .exec(),
       this.fcObligationModel
-        .find({ groupId: { $in: groupIds }, collectionDate: { $gte: fromDate, $lte: toDate } })
+        .aggregate<{ _id: string; expected: number; outstanding: number }>([
+          {
+            $match: {
+              groupId: { $in: groupIds },
+              collectionDate: { $gte: fromDate, $lte: toDate },
+            },
+          },
+          {
+            $group: {
+              _id: '$collectionDate',
+              expected: { $sum: '$scheduledAmountPaise' },
+              outstanding: { $sum: '$outstandingAmountPaise' },
+            },
+          },
+        ])
         .exec(),
       this.paymentModel
-        .find({
-          groupId: { $in: groupIds },
-          paymentDate: { $gte: fromDate, $lte: toDate },
-          status: PaymentStatus.CONFIRMED,
-        })
+        .aggregate<{ _id: string; actual: number }>([
+          {
+            $match: {
+              groupId: { $in: groupIds },
+              paymentDate: { $gte: fromDate, $lte: toDate },
+              status: PaymentStatus.CONFIRMED,
+            },
+          },
+          { $group: { _id: '$paymentDate', actual: { $sum: '$receivedAmountPaise' } } },
+        ])
         .exec(),
       this.fcPaymentModel
-        .find({
-          groupId: { $in: groupIds },
-          paymentDate: { $gte: fromDate, $lte: toDate },
-          status: PaymentStatus.CONFIRMED,
-        })
+        .aggregate<{ _id: string; actual: number }>([
+          {
+            $match: {
+              groupId: { $in: groupIds },
+              paymentDate: { $gte: fromDate, $lte: toDate },
+              status: PaymentStatus.CONFIRMED,
+            },
+          },
+          { $group: { _id: '$paymentDate', actual: { $sum: '$receivedAmountPaise' } } },
+        ])
         .exec(),
     ]);
 
     const series = buckets.map((b) => {
-      const regExp = regObls.filter((o) => o.dueDate >= b.startDate && o.dueDate <= b.endDate);
-      const fcExp = fcObls.filter(
-        (o) => o.collectionDate >= b.startDate && o.collectionDate <= b.endDate,
-      );
-      const regAct = regPays.filter(
-        (p) => p.paymentDate >= b.startDate && p.paymentDate <= b.endDate,
-      );
-      const fcAct = fcPays.filter(
-        (p) => p.paymentDate >= b.startDate && p.paymentDate <= b.endDate,
-      );
+      let expectedCollectionsPaise = 0;
+      let actualCollectionsPaise = 0;
+      let outstandingCollectionsPaise = 0;
 
-      const expectedCollectionsPaise =
-        regExp.reduce((s, o) => s + o.totalDuePaise, 0) +
-        fcExp.reduce((s, o) => s + o.scheduledAmountPaise, 0);
-      const actualCollectionsPaise =
-        regAct.reduce((s, p) => s + p.receivedAmountPaise, 0) +
-        fcAct.reduce((s, p) => s + p.receivedAmountPaise, 0);
-      const outstandingCollectionsPaise =
-        regExp.reduce((s, o) => s + Math.max(0, o.totalDuePaise - o.paidAmountPaise), 0) +
-        fcExp.reduce((s, o) => s + o.outstandingAmountPaise, 0);
+      for (const r of regOblByDate) {
+        if (r._id >= b.startDate && r._id <= b.endDate) {
+          expectedCollectionsPaise += r.expected;
+          outstandingCollectionsPaise += r.outstanding;
+        }
+      }
+      for (const r of fcOblByDate) {
+        if (r._id >= b.startDate && r._id <= b.endDate) {
+          expectedCollectionsPaise += r.expected;
+          outstandingCollectionsPaise += r.outstanding;
+        }
+      }
+      for (const r of regPayByDate) {
+        if (r._id >= b.startDate && r._id <= b.endDate) {
+          actualCollectionsPaise += r.actual;
+        }
+      }
+      for (const r of fcPayByDate) {
+        if (r._id >= b.startDate && r._id <= b.endDate) {
+          actualCollectionsPaise += r.actual;
+        }
+      }
 
       return {
         periodKey: b.periodKey,
@@ -846,10 +1177,13 @@ export class AdminDashboardService {
     });
   }
 
-  async getCashFlowTrends(query: DashboardQueryDto): Promise<ReportEnvelope> {
-    const window = this.foundation.resolveWindow(query);
+  async getCashFlowTrends(
+    query: DashboardQueryDto,
+    preResolved?: PreResolvedAdminContext,
+  ): Promise<ReportEnvelope> {
+    const window = preResolved?.window ?? this.foundation.resolveWindow(query);
     const granularity = query.granularity ?? TrendGranularity.MONTHLY;
-    const { groupIds } = await this.foundation.resolveMatchingGroupIds(query);
+    const { groupIds } = preResolved ?? (await this.foundation.resolveMatchingGroupIds(query));
     const todayIst = this.foundation.clock.getTodayIstIsoDate();
     const fromDate = window.fromDate ?? `${todayIst.slice(0, 4)}-01-01`;
     const toDate = window.toDate ?? todayIst;
@@ -861,23 +1195,75 @@ export class AdminDashboardService {
     }
 
     const buckets = enumerateTrendBuckets(fromDate, toDate, granularity);
-    const openingLedger = await this.foundation.aggregateLedgerAsOf({
-      asOfDate: addIsoDays(fromDate, -1),
-      groupIds,
-      termId: query.termId,
-      excludeInterGroupEliminations: !query.groupId,
-    });
+    const termObjectId = query.termId ? new Types.ObjectId(query.termId) : null;
 
-    const ledgerDocs = await this.ledgerModel
-      .find({
-        effectiveDate: { $gte: fromDate, $lte: toDate },
-        'entries.groupId': { $in: groupIds },
-        ...(query.termId ? { 'entries.termId': new Types.ObjectId(query.termId) } : {}),
-      })
-      .sort({ effectiveDate: 1 })
-      .exec();
+    const entryMatch: Record<string, unknown> = {
+      'entries.groupId': { $in: groupIds },
+      'entries.accountCode': AccountCode.CASH_BANK,
+    };
+    if (termObjectId) {
+      entryMatch['entries.termId'] = termObjectId;
+    }
 
-    const groupIdSet = new Set(groupIds.map((id) => id.toString()));
+    const [openingLedger, perTxCashRows] = await Promise.all([
+      this.foundation.aggregateLedgerAsOf({
+        asOfDate: addIsoDays(fromDate, -1),
+        groupIds,
+        termId: query.termId,
+        excludeInterGroupEliminations: !query.groupId,
+      }),
+      this.ledgerModel
+        .aggregate<{
+          _id: Types.ObjectId;
+          effectiveDate: string;
+          transactionType: LedgerTransactionType;
+          txIn: number;
+          txOut: number;
+        }>([
+          {
+            $match: {
+              effectiveDate: { $gte: fromDate, $lte: toDate },
+              'entries.groupId': { $in: groupIds },
+              ...(termObjectId ? { 'entries.termId': termObjectId } : {}),
+            },
+          },
+          { $unwind: '$entries' },
+          { $match: entryMatch },
+          {
+            $group: {
+              _id: '$_id',
+              effectiveDate: { $first: '$effectiveDate' },
+              transactionType: { $first: '$transactionType' },
+              txIn: { $sum: '$entries.debitPaise' },
+              txOut: { $sum: '$entries.creditPaise' },
+            },
+          },
+          { $sort: { effectiveDate: 1 } },
+        ])
+        .exec(),
+    ]);
+
+    const dailyCashMap = new Map<string, { inflows: number; outflows: number }>();
+    for (const row of perTxCashRows) {
+      const isInternal =
+        !query.groupId &&
+        (row.transactionType === LedgerTransactionType.INTER_GROUP_BORROWING_TRANSFER ||
+          row.transactionType === LedgerTransactionType.INTER_GROUP_PRINCIPAL_REPAYMENT ||
+          row.transactionType === LedgerTransactionType.INTER_GROUP_INTEREST_PAYMENT);
+
+      const cur = dailyCashMap.get(row.effectiveDate) ?? { inflows: 0, outflows: 0 };
+      if (isInternal) {
+        const net = row.txIn - row.txOut;
+        if (net > 0) cur.inflows += net;
+        if (net < 0) cur.outflows += Math.abs(net);
+      } else {
+        cur.inflows += row.txIn;
+        cur.outflows += row.txOut;
+      }
+      dailyCashMap.set(row.effectiveDate, cur);
+    }
+
+    const dailyEntries = Array.from(dailyCashMap.entries());
     let runningCash = openingLedger.cashInflowsPaise - openingLedger.cashOutflowsPaise;
 
     const series = buckets.map((b) => {
@@ -885,31 +1271,10 @@ export class AdminDashboardService {
       let cashInflowsPaise = 0;
       let cashOutflowsPaise = 0;
 
-      for (const tx of ledgerDocs) {
-        if (tx.effectiveDate < b.startDate || tx.effectiveDate > b.endDate) continue;
-        const isInternal =
-          !query.groupId &&
-          (tx.transactionType === LedgerTransactionType.INTER_GROUP_BORROWING_TRANSFER ||
-            tx.transactionType === LedgerTransactionType.INTER_GROUP_PRINCIPAL_REPAYMENT ||
-            tx.transactionType === LedgerTransactionType.INTER_GROUP_INTEREST_PAYMENT);
-
-        let txIn = 0;
-        let txOut = 0;
-        for (const e of tx.entries) {
-          if (!groupIdSet.has(e.groupId.toString())) continue;
-          if (query.termId && e.termId?.toString() !== query.termId) continue;
-          if (e.accountCode === AccountCode.CASH_BANK) {
-            txIn += e.debitPaise;
-            txOut += e.creditPaise;
-          }
-        }
-        if (isInternal) {
-          const net = txIn - txOut;
-          if (net > 0) cashInflowsPaise += net;
-          if (net < 0) cashOutflowsPaise += Math.abs(net);
-        } else {
-          cashInflowsPaise += txIn;
-          cashOutflowsPaise += txOut;
+      for (const [dateKey, totals] of dailyEntries) {
+        if (dateKey >= b.startDate && dateKey <= b.endDate) {
+          cashInflowsPaise += totals.inflows;
+          cashOutflowsPaise += totals.outflows;
         }
       }
 
@@ -942,10 +1307,13 @@ export class AdminDashboardService {
     });
   }
 
-  async getIncomeExpenseTrends(query: DashboardQueryDto): Promise<ReportEnvelope> {
-    const window = this.foundation.resolveWindow(query);
+  async getIncomeExpenseTrends(
+    query: DashboardQueryDto,
+    preResolved?: PreResolvedAdminContext,
+  ): Promise<ReportEnvelope> {
+    const window = preResolved?.window ?? this.foundation.resolveWindow(query);
     const granularity = query.granularity ?? TrendGranularity.MONTHLY;
-    const { groupIds } = await this.foundation.resolveMatchingGroupIds(query);
+    const { groupIds } = preResolved ?? (await this.foundation.resolveMatchingGroupIds(query));
     const todayIst = this.foundation.clock.getTodayIstIsoDate();
     const fromDate = window.fromDate ?? `${todayIst.slice(0, 4)}-01-01`;
     const toDate = window.toDate ?? todayIst;
@@ -957,15 +1325,47 @@ export class AdminDashboardService {
     }
 
     const buckets = enumerateTrendBuckets(fromDate, toDate, granularity);
-    const ledgerDocs = await this.ledgerModel
-      .find({
-        effectiveDate: { $gte: fromDate, $lte: toDate },
-        'entries.groupId': { $in: groupIds },
-        ...(query.termId ? { 'entries.termId': new Types.ObjectId(query.termId) } : {}),
-      })
-      .exec();
+    const termObjectId = query.termId ? new Types.ObjectId(query.termId) : null;
+    const pnlAccounts = [
+      AccountCode.FUND_INTEREST_INCOME,
+      AccountCode.PENALTY_INCOME,
+      AccountCode.FINANCING_EXPENSE,
+      AccountCode.GROUP_OPERATING_EXPENSE,
+      AccountCode.MEMBER_BENEFIT_EXPENSE,
+    ];
 
-    const groupIdSet = new Set(groupIds.map((id) => id.toString()));
+    const entryMatch: Record<string, unknown> = {
+      'entries.groupId': { $in: groupIds },
+      'entries.accountCode': { $in: pnlAccounts },
+    };
+    if (termObjectId) {
+      entryMatch['entries.termId'] = termObjectId;
+    }
+
+    const aggRows = await this.ledgerModel
+      .aggregate<{
+        _id: { effectiveDate: string; accountCode: AccountCode };
+        totalDebit: number;
+        totalCredit: number;
+      }>([
+        {
+          $match: {
+            effectiveDate: { $gte: fromDate, $lte: toDate },
+            'entries.groupId': { $in: groupIds },
+            ...(termObjectId ? { 'entries.termId': termObjectId } : {}),
+          },
+        },
+        { $unwind: '$entries' },
+        { $match: entryMatch },
+        {
+          $group: {
+            _id: { effectiveDate: '$effectiveDate', accountCode: '$entries.accountCode' },
+            totalDebit: { $sum: '$entries.debitPaise' },
+            totalCredit: { $sum: '$entries.creditPaise' },
+          },
+        },
+      ])
+      .exec();
 
     const series = buckets.map((b) => {
       let recognizedInterestIncomePaise = 0;
@@ -974,23 +1374,20 @@ export class AdminDashboardService {
       let groupExpensesPaise = 0;
       let memberBenefitExpensePaise = 0;
 
-      for (const tx of ledgerDocs) {
-        if (tx.effectiveDate < b.startDate || tx.effectiveDate > b.endDate) continue;
-        for (const e of tx.entries) {
-          if (!groupIdSet.has(e.groupId.toString())) continue;
-          if (query.termId && e.termId?.toString() !== query.termId) continue;
-
-          if (e.accountCode === AccountCode.FUND_INTEREST_INCOME) {
-            recognizedInterestIncomePaise += e.creditPaise - e.debitPaise;
-          } else if (e.accountCode === AccountCode.PENALTY_INCOME) {
-            penaltyIncomePaise += e.creditPaise - e.debitPaise;
-          } else if (e.accountCode === AccountCode.FINANCING_EXPENSE) {
-            borrowingInterestExpensePaise += e.debitPaise - e.creditPaise;
-          } else if (e.accountCode === AccountCode.GROUP_OPERATING_EXPENSE) {
-            groupExpensesPaise += e.debitPaise - e.creditPaise;
-          } else if (e.accountCode === AccountCode.MEMBER_BENEFIT_EXPENSE) {
-            memberBenefitExpensePaise += e.debitPaise - e.creditPaise;
-          }
+      for (const row of aggRows) {
+        const d = row._id.effectiveDate;
+        if (d < b.startDate || d > b.endDate) continue;
+        const code = row._id.accountCode;
+        if (code === AccountCode.FUND_INTEREST_INCOME) {
+          recognizedInterestIncomePaise += row.totalCredit - row.totalDebit;
+        } else if (code === AccountCode.PENALTY_INCOME) {
+          penaltyIncomePaise += row.totalCredit - row.totalDebit;
+        } else if (code === AccountCode.FINANCING_EXPENSE) {
+          borrowingInterestExpensePaise += row.totalDebit - row.totalCredit;
+        } else if (code === AccountCode.GROUP_OPERATING_EXPENSE) {
+          groupExpensesPaise += row.totalDebit - row.totalCredit;
+        } else if (code === AccountCode.MEMBER_BENEFIT_EXPENSE) {
+          memberBenefitExpensePaise += row.totalDebit - row.totalCredit;
         }
       }
 
@@ -1240,11 +1637,14 @@ export class AdminDashboardService {
     });
   }
 
-  async getActionItems(query: DashboardQueryDto): Promise<ReportEnvelope> {
-    const window = this.foundation.resolveWindow(query);
+  async getActionItems(
+    query: DashboardQueryDto,
+    preResolved?: PreResolvedAdminContext,
+  ): Promise<ReportEnvelope> {
+    const window = preResolved?.window ?? this.foundation.resolveWindow(query);
     const todayIst = this.foundation.clock.getTodayIstIsoDate();
     const upcomingEnd = addIsoDays(todayIst, 14);
-    const { groupIds } = await this.foundation.resolveMatchingGroupIds(query);
+    const { groupIds } = preResolved ?? (await this.foundation.resolveMatchingGroupIds(query));
 
     const [
       regOblDueToday,
@@ -1479,9 +1879,13 @@ export class AdminDashboardService {
     });
   }
 
-  async getRecentTransactions(query: DashboardQueryDto): Promise<ReportEnvelope> {
-    const window = this.foundation.resolveWindow(query);
-    const { groupIds, groupMap } = await this.foundation.resolveMatchingGroupIds(query);
+  async getRecentTransactions(
+    query: DashboardQueryDto,
+    preResolved?: PreResolvedAdminContext,
+  ): Promise<ReportEnvelope> {
+    const window = preResolved?.window ?? this.foundation.resolveWindow(query);
+    const { groupIds, groupMap } =
+      preResolved ?? (await this.foundation.resolveMatchingGroupIds(query));
     const limit = Math.min(query.limit ?? 20, 100);
 
     const filter: Record<string, unknown> = { 'entries.groupId': { $in: groupIds } };
@@ -1496,9 +1900,21 @@ export class AdminDashboardService {
     }
 
     const docs = await this.ledgerModel
-      .find(filter)
+      .find(filter, {
+        transactionCode: 1,
+        transactionType: 1,
+        effectiveDate: 1,
+        postedAt: 1,
+        referenceType: 1,
+        referenceId: 1,
+        termId: 1,
+        reversalOfTransactionId: 1,
+        'entries.groupId': 1,
+        'entries.debitPaise': 1,
+      })
       .sort({ postedAt: -1, createdAt: -1 })
       .limit(limit)
+      .lean()
       .exec();
 
     const rows = docs.map((tx) => {
@@ -1529,6 +1945,21 @@ export class AdminDashboardService {
       summary: { count: rows.length },
       data: rows,
     });
+  }
+
+  private async aggregateSum(
+    // eslint-disable-next-line @typescript-eslint/no-explicit-any
+    model: Model<any>,
+    match: Record<string, unknown>,
+    sumExpression: string | Record<string, unknown>,
+  ): Promise<number> {
+    const rows = await model
+      .aggregate<{ total: number }>([
+        { $match: match },
+        { $group: { _id: null, total: { $sum: sumExpression } } },
+      ])
+      .exec();
+    return rows[0]?.total ?? 0;
   }
 }
 

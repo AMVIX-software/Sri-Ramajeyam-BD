@@ -4,8 +4,14 @@ import { CurrentUser } from '@/common/decorators/current-user.decorator';
 import { Roles } from '@/common/decorators/roles.decorator';
 import { AuthenticatedUser } from '@/common/types/authenticated-user.types';
 import { DashboardQueryDto } from '@/modules/dashboard/dto/dashboard-query.dto';
-import { AdminDashboardService } from '@/modules/dashboard/services/admin-dashboard.service';
-import { MemberDashboardService } from '@/modules/dashboard/services/member-dashboard.service';
+import {
+  AdminDashboardOverview,
+  AdminDashboardService,
+} from '@/modules/dashboard/services/admin-dashboard.service';
+import {
+  MemberDashboardOverview,
+  MemberDashboardService,
+} from '@/modules/dashboard/services/member-dashboard.service';
 import { ReportEnvelope } from '@/modules/reports/types/report-metadata.types';
 import { UserRole } from '@/modules/users/enums/user-role.enum';
 
@@ -16,6 +22,21 @@ export class DashboardController {
     private readonly adminDashboardService: AdminDashboardService,
     private readonly memberDashboardService: MemberDashboardService,
   ) {}
+
+  @Get('admin/overview')
+  @ApiTags('Admin Dashboard')
+  @Roles(UserRole.ADMIN)
+  @ApiOperation({
+    summary:
+      'Consolidated single-request Admin Dashboard overview (operational, financial, trends, actions, recent tx)',
+  })
+  @ApiResponse({ status: 200, description: 'Admin dashboard overview retrieved successfully' })
+  async getAdminOverview(
+    @Query() query: DashboardQueryDto,
+  ): Promise<{ message: string; data: AdminDashboardOverview }> {
+    const data = await this.adminDashboardService.getAdminOverview(query);
+    return { message: 'Admin dashboard overview retrieved successfully', data };
+  }
 
   @Get('admin/summary')
   @ApiTags('Admin Dashboard')
@@ -118,6 +139,22 @@ export class DashboardController {
   ): Promise<{ message: string; data: ReportEnvelope }> {
     const data = await this.adminDashboardService.getRecentTransactions(query);
     return { message: 'Recent transactions retrieved successfully', data };
+  }
+
+  @Get('member/overview')
+  @ApiTags('Member Dashboard')
+  @Roles(UserRole.MEMBER, UserRole.ADMIN)
+  @ApiOperation({
+    summary:
+      'Consolidated single-request Member Dashboard overview (summary, upcoming dues, recent activity)',
+  })
+  @ApiResponse({ status: 200, description: 'Member dashboard overview retrieved successfully' })
+  async getMemberOverview(
+    @CurrentUser() actor: AuthenticatedUser,
+    @Query() query: DashboardQueryDto,
+  ): Promise<{ message: string; data: MemberDashboardOverview }> {
+    const data = await this.memberDashboardService.getMemberOverview(actor, query);
+    return { message: 'Member dashboard overview retrieved successfully', data };
   }
 
   @Get('member/summary')

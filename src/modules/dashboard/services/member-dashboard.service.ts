@@ -1,8 +1,9 @@
-import { Injectable } from '@nestjs/common';
+import { Injectable, Optional } from '@nestjs/common';
 import { InjectModel } from '@nestjs/mongoose';
 import { Model, Types } from 'mongoose';
 import { AuthenticatedUser } from '@/common/types/authenticated-user.types';
 import { calculateEndMonth, generateScheduleDueDate } from '@/common/utils/date.util';
+import { MemberDocument } from '@/modules/members/schemas/member.schema';
 import { DashboardQueryDto } from '@/modules/dashboard/dto/dashboard-query.dto';
 import {
   EnrollmentPayoutStatus,
@@ -117,8 +118,18 @@ import {
 import { PayoutRecordStatus } from '@/modules/payouts/enums/payout.enum';
 import { Payout, PayoutDocument } from '@/modules/payouts/schemas/payout.schema';
 import { Receipt, ReceiptDocument } from '@/modules/receipts/schemas/receipt.schema';
+import { DashboardSnapshotService } from '@/modules/reports/services/dashboard-snapshot.service';
 import { ReportingFoundationService } from '@/modules/reports/services/reporting-foundation.service';
 import { ReportEnvelope } from '@/modules/reports/types/report-metadata.types';
+
+export interface MemberDashboardOverview {
+  version: number;
+  generatedAt: string;
+  asOfDate: string;
+  summary: ReportEnvelope;
+  upcomingPayments: ReportEnvelope;
+  recentTransactions: ReportEnvelope;
+}
 
 @Injectable()
 export class MemberDashboardService {
@@ -168,15 +179,48 @@ export class MemberDashboardService {
     private readonly fcSettlementModel: Model<FundChitSettlementDocument>,
     @InjectModel(FundChitSettlementPayment.name)
     private readonly fcSettlementPayModel: Model<FundChitSettlementPaymentDocument>,
+    @Optional() private readonly snapshotService?: DashboardSnapshotService,
   ) {}
+
+  /**
+   * Consolidated single-request Member Dashboard snapshot.
+   * Resolves the authenticated member once and executes summary, upcoming dues, and recent activity in parallel.
+   */
+  async getMemberOverview(
+    actor: AuthenticatedUser,
+    query: DashboardQueryDto,
+  ): Promise<MemberDashboardOverview> {
+    const member = await this.foundation.resolveMemberForActor(actor);
+    const window = this.foundation.resolveWindow(query);
+
+    const [version, summary, upcomingPayments, recentTransactions] = await Promise.all([
+      this.snapshotService ? this.snapshotService.getVersion() : Promise.resolve(1),
+      this.getSummary(actor, query, member),
+      this.getUpcomingPayments(actor, query, member),
+      this.getRecentTransactions(actor, query, member),
+    ]);
+
+    return {
+      version,
+      generatedAt: this.foundation.clock.getNow().toISOString(),
+      asOfDate: window.asOfDate,
+      summary,
+      upcomingPayments,
+      recentTransactions,
+    };
+  }
 
   /**
    * Phase 10C: every query is scoped to the authenticated member (or to the member's own
    * enrollment / group / term ids), uses lean() + projection, and payment totals are summed
    * in MongoDB. Output values and response shape are unchanged from the Phase 10B version.
    */
-  async getSummary(actor: AuthenticatedUser, query: DashboardQueryDto): Promise<ReportEnvelope> {
-    const member = await this.foundation.resolveMemberForActor(actor);
+  async getSummary(
+    actor: AuthenticatedUser,
+    query: DashboardQueryDto,
+    preResolvedMember?: MemberDocument,
+  ): Promise<ReportEnvelope> {
+    const member = preResolvedMember ?? (await this.foundation.resolveMemberForActor(actor));
     const window = this.foundation.resolveWindow(query);
     const todayIst = this.foundation.clock.getTodayIstIsoDate();
     const memberId = member._id;
@@ -1059,34 +1103,76 @@ export class MemberDashboardService {
   async getUpcomingPayments(
     actor: AuthenticatedUser,
     query: DashboardQueryDto,
+    preResolvedMember?: MemberDocument,
   ): Promise<ReportEnvelope> {
-    const member = await this.foundation.resolveMemberForActor(actor);
+    const member = preResolvedMember ?? (await this.foundation.resolveMemberForActor(actor));
     const window = this.foundation.resolveWindow(query);
     const todayIst = this.foundation.clock.getTodayIstIsoDate();
 
     const [regObls, fcObls, fcIntDues, fcPenalties] = await Promise.all([
       this.obligationModel
-        .find({
-          memberId: member._id,
-          paymentStatus: { $ne: ObligationPaymentStatus.PAID },
-        })
+        .find(
+          {
+            memberId: member._id,
+            paymentStatus: { $ne: ObligationPaymentStatus.PAID },
+          },
+          {
+            obligationCode: 1,
+            groupId: 1,
+            enrollmentId: 1,
+            dueDate: 1,
+            totalDuePaise: 1,
+            paidAmountPaise: 1,
+          },
+        )
         .sort({ dueDate: 1 })
+        .lean()
         .exec(),
       this.fcObligationModel
-        .find({ memberId: member._id, outstandingAmountPaise: { $gt: 0 } })
+        .find(
+          { memberId: member._id, outstandingAmountPaise: { $gt: 0 } },
+          {
+            obligationCode: 1,
+            groupId: 1,
+            enrollmentId: 1,
+            effectivePaymentDeadline: 1,
+            outstandingAmountPaise: 1,
+          },
+        )
         .sort({ collectionDate: 1 })
+        .lean()
         .exec(),
       this.fcInterestDueModel
-        .find({ memberId: member._id, outstandingInterestPaise: { $gt: 0 } })
+        .find(
+          { memberId: member._id, outstandingInterestPaise: { $gt: 0 } },
+          {
+            interestDueCode: 1,
+            groupId: 1,
+            enrollmentId: 1,
+            effectivePaymentDeadline: 1,
+            outstandingInterestPaise: 1,
+          },
+        )
         .sort({ effectivePaymentDeadline: 1 })
+        .lean()
         .exec(),
       this.fcPenaltyModel
-        .find({
-          memberId: member._id,
-          status: { $ne: PenaltyStatus.WAIVED },
-          outstandingPenaltyAmountPaise: { $gt: 0 },
-        })
+        .find(
+          {
+            memberId: member._id,
+            status: { $ne: PenaltyStatus.WAIVED },
+            outstandingPenaltyAmountPaise: { $gt: 0 },
+          },
+          {
+            penaltyCode: 1,
+            groupId: 1,
+            enrollmentId: 1,
+            assessmentDate: 1,
+            outstandingPenaltyAmountPaise: 1,
+          },
+        )
         .sort({ assessmentDate: 1 })
+        .lean()
         .exec(),
     ]);
 
@@ -1145,8 +1231,9 @@ export class MemberDashboardService {
   async getRecentTransactions(
     actor: AuthenticatedUser,
     query: DashboardQueryDto,
+    preResolvedMember?: MemberDocument,
   ): Promise<ReportEnvelope> {
-    const member = await this.foundation.resolveMemberForActor(actor);
+    const member = preResolvedMember ?? (await this.foundation.resolveMemberForActor(actor));
     const window = this.foundation.resolveWindow(query);
     const limit = Math.min(query.limit ?? 20, 100);
 
@@ -1162,46 +1249,142 @@ export class MemberDashboardService {
       receipts,
     ] = await Promise.all([
       this.paymentModel
-        .find({ memberId: member._id })
+        .find(
+          { memberId: member._id },
+          {
+            paymentDate: 1,
+            paymentCode: 1,
+            receivedAmountPaise: 1,
+            status: 1,
+            paymentMethod: 1,
+            groupId: 1,
+          },
+        )
         .sort({ paymentDate: -1 })
         .limit(limit)
+        .lean()
         .exec(),
       this.payoutModel
-        .find({ memberId: member._id })
+        .find(
+          { memberId: member._id },
+          {
+            disbursementDate: 1,
+            payoutCode: 1,
+            payoutAmountPaise: 1,
+            status: 1,
+            paymentMethod: 1,
+            groupId: 1,
+            receiptId: 1,
+          },
+        )
         .sort({ disbursementDate: -1 })
         .limit(limit)
+        .lean()
         .exec(),
       this.fcPaymentModel
-        .find({ memberId: member._id })
+        .find(
+          { memberId: member._id },
+          {
+            paymentDate: 1,
+            paymentCode: 1,
+            receivedAmountPaise: 1,
+            status: 1,
+            paymentMethod: 1,
+            groupId: 1,
+            receiptId: 1,
+          },
+        )
         .sort({ paymentDate: -1 })
         .limit(limit)
+        .lean()
         .exec(),
       this.fcDisbursementModel
-        .find({ memberId: member._id })
+        .find(
+          { memberId: member._id },
+          {
+            distributionDate: 1,
+            distributionCode: 1,
+            distributedAmountPaise: 1,
+            status: 1,
+            paymentMethod: 1,
+            groupId: 1,
+            receiptId: 1,
+          },
+        )
         .sort({ distributionDate: -1 })
         .limit(limit)
+        .lean()
         .exec(),
       this.fcInterestPayModel
-        .find({ memberId: member._id })
+        .find(
+          { memberId: member._id },
+          {
+            paymentDate: 1,
+            paymentCode: 1,
+            paidAmountPaise: 1,
+            paymentMethod: 1,
+            groupId: 1,
+            receiptId: 1,
+          },
+        )
         .sort({ paymentDate: -1 })
         .limit(limit)
+        .lean()
         .exec(),
       this.fcRepaymentModel
-        .find({ memberId: member._id })
+        .find(
+          { memberId: member._id },
+          {
+            repaymentDate: 1,
+            repaymentCode: 1,
+            repaymentAmountPaise: 1,
+            paymentMethod: 1,
+            groupId: 1,
+            receiptId: 1,
+          },
+        )
         .sort({ repaymentDate: -1 })
         .limit(limit)
+        .lean()
         .exec(),
       this.fcPenaltyPayModel
-        .find({ memberId: member._id })
+        .find(
+          { memberId: member._id },
+          {
+            paymentDate: 1,
+            paymentCode: 1,
+            receivedAmountPaise: 1,
+            paymentMethod: 1,
+            groupId: 1,
+            receiptId: 1,
+          },
+        )
         .sort({ paymentDate: -1 })
         .limit(limit)
+        .lean()
         .exec(),
       this.fcSettlementPayModel
-        .find({ memberId: member._id })
+        .find(
+          { memberId: member._id },
+          {
+            paymentDate: 1,
+            paymentCode: 1,
+            paidAmountPaise: 1,
+            paymentMethod: 1,
+            groupId: 1,
+            receiptId: 1,
+          },
+        )
         .sort({ paymentDate: -1 })
         .limit(limit)
+        .lean()
         .exec(),
-      this.receiptModel.find({ memberId: member._id }).sort({ issuedAt: -1 }).limit(limit).exec(),
+      this.receiptModel
+        .find({ memberId: member._id }, { receiptNumber: 1 })
+        .sort({ issuedAt: -1 })
+        .limit(limit)
+        .lean()
+        .exec(),
     ]);
 
     const receiptMap = new Map<string, string>();

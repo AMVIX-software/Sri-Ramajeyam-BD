@@ -117,6 +117,28 @@ export class NotificationEventsService implements OnModuleInit, OnModuleDestroy 
         }
         return;
 
+      case AuditAction.BULK_ENROLLMENT_CREATED:
+      case DomainEventAction.REGULAR_ENROLLMENTS_BULK_CREATED: {
+        const breakdown = Array.isArray(after.memberBreakdown)
+          ? (after.memberBreakdown as Array<{ memberId?: string; chitCount?: number }>)
+          : [];
+        const groupName = str(after.groupName);
+        for (const item of breakdown) {
+          if (!item.memberId) continue;
+          const countLabel =
+            item.chitCount && item.chitCount > 1 ? `${item.chitCount} chits` : '1 chit';
+          await this.notifications.notifyMember(item.memberId, {
+            ...base,
+            dedupeKey: `${e.action}:${e.entityId}:${item.memberId}:${str(after.enrollmentsCreated)}`,
+            type: NotificationType.ENROLLMENT_CREATED,
+            params: { code: countLabel, group: groupName },
+            referenceType: 'GROUP',
+            actionUrl: '/member/groups',
+          });
+        }
+        return;
+      }
+
       case DomainEventAction.REGULAR_GROUP_ACTIVATED: {
         const rows = await this.enrollmentModel
           .find(

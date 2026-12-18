@@ -4,6 +4,7 @@ import { JwtService } from '@nestjs/jwt';
 import { InjectModel } from '@nestjs/mongoose';
 import * as crypto from 'crypto';
 import { Model, Types } from 'mongoose';
+import { DomainEventAction, publishDomainEvent } from '@/common/events/domain-events';
 import { Session, SessionDocument } from '@/modules/auth/schemas/session.schema';
 import { RefreshTokenPayload } from '@/modules/auth/types/auth.types';
 
@@ -197,6 +198,11 @@ export class SessionService {
         { $set: { revokedAt: new Date() } },
       )
       .exec();
+    publishDomainEvent(null, {
+      action: DomainEventAction.AUTH_SESSION_REVOKED,
+      entityType: 'SESSION',
+      entityId: sessionId,
+    });
   }
 
   async revokeAllUserSessions(userId: string): Promise<void> {
@@ -207,5 +213,10 @@ export class SessionService {
         { $set: { revokedAt: new Date() } },
       )
       .exec();
+    publishDomainEvent(null, {
+      action: DomainEventAction.AUTH_USER_SESSIONS_REVOKED,
+      entityType: 'USER',
+      entityId: userId,
+    });
   }
 }

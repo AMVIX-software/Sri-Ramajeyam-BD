@@ -1,5 +1,6 @@
 import { Global, Module } from '@nestjs/common';
 import { MongooseModule } from '@nestjs/mongoose';
+import { Counter, CounterSchema } from '@/common/schemas/counter.schema';
 import {
   BorrowingInterestDue,
   BorrowingInterestDueSchema,
@@ -44,9 +45,11 @@ import {
 } from '@/modules/payout-requests/schemas/payout-request.schema';
 import { Payout, PayoutSchema } from '@/modules/payouts/schemas/payout.schema';
 import { PdfRendererService } from '@/modules/exports/pdf/pdf-renderer.service';
+import { DashboardSnapshotService } from '@/modules/reports/services/dashboard-snapshot.service';
 import { ReportingFoundationService } from '@/modules/reports/services/reporting-foundation.service';
 
 const REPORTING_MODELS = MongooseModule.forFeature([
+  { name: Counter.name, schema: CounterSchema },
   { name: Enrollment.name, schema: EnrollmentSchema },
   { name: MonthlyObligation.name, schema: MonthlyObligationSchema },
   { name: Payment.name, schema: PaymentSchema },
@@ -65,7 +68,12 @@ const REPORTING_MODELS = MongooseModule.forFeature([
 @Global()
 @Module({
   imports: [REPORTING_MODELS],
-  providers: [ReportingFoundationService, PdfRendererService],
-  exports: [REPORTING_MODELS, ReportingFoundationService, PdfRendererService],
+  providers: [ReportingFoundationService, DashboardSnapshotService, PdfRendererService],
+  exports: [
+    REPORTING_MODELS,
+    ReportingFoundationService,
+    DashboardSnapshotService,
+    PdfRendererService,
+  ],
 })
 export class ReportingFoundationModule {}

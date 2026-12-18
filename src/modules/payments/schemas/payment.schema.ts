@@ -72,5 +72,6 @@ export const PaymentSchema = SchemaFactory.createForClass(Payment);
 PaymentSchema.index({ idempotencyKey: 1 }, { unique: true });
 PaymentSchema.index({ memberId: 1, paymentDate: -1 });
 PaymentSchema.index({ groupId: 1, paymentDate: -1 });
+PaymentSchema.index({ groupId: 1, status: 1, paymentDate: -1 });
 PaymentSchema.index({ status: 1, recordedAt: -1 });
 PaymentSchema.index({ paymentDate: -1, status: 1 });

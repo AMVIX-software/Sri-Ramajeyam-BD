@@ -62,5 +62,7 @@ export const MonthlyObligationSchema = SchemaFactory.createForClass(MonthlyOblig
 
 MonthlyObligationSchema.index({ enrollmentId: 1, monthNumber: 1 }, { unique: true });
 MonthlyObligationSchema.index({ groupId: 1, obligationMonth: 1 });
+MonthlyObligationSchema.index({ groupId: 1, dueDate: 1, paymentStatus: 1 });
 MonthlyObligationSchema.index({ memberId: 1, obligationMonth: 1 });
+MonthlyObligationSchema.index({ memberId: 1, paymentStatus: 1, dueDate: 1 });
 MonthlyObligationSchema.index({ dueDate: 1, paymentStatus: 1 });

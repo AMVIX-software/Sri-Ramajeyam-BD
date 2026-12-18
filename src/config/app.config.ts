@@ -33,6 +33,10 @@ export interface AppConfig {
   pdfChromeExecutablePath: string | null;
   reportExportMaxRows: number;
   trustProxy: string;
+  bulkEnrollmentMaxMembers: number;
+  bulkEnrollmentMaxChitsPerMember: number;
+  bulkEnrollmentMaxTotalChits: number;
+  socketIoEnabled: boolean;
 }
 
 export const appConfig = registerAs('app', (): AppConfig => {
@@ -77,5 +81,9 @@ export const appConfig = registerAs('app', (): AppConfig => {
     pdfChromeExecutablePath: process.env.PDF_CHROME_EXECUTABLE_PATH?.trim() || null,
     reportExportMaxRows: Number(process.env.REPORT_EXPORT_MAX_ROWS ?? 5000),
     trustProxy: process.env.TRUST_PROXY ?? 'false',
+    bulkEnrollmentMaxMembers: Number(process.env.BULK_ENROLLMENT_MAX_MEMBERS ?? 50),
+    bulkEnrollmentMaxChitsPerMember: Number(process.env.BULK_ENROLLMENT_MAX_CHITS_PER_MEMBER ?? 10),
+    bulkEnrollmentMaxTotalChits: Number(process.env.BULK_ENROLLMENT_MAX_TOTAL_CHITS ?? 200),
+    socketIoEnabled: (process.env.SOCKET_IO_ENABLED ?? 'true') === 'true',
   };
 });

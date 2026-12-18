@@ -1,3 +1,4 @@
+import { createHash } from 'crypto';
 import {
   BadRequestException,
   ConflictException,
@@ -6,6 +7,7 @@ import {
   NotFoundException,
   Optional,
 } from '@nestjs/common';
+import { ConfigService } from '@nestjs/config';
 import { InjectConnection, InjectModel } from '@nestjs/mongoose';
 import { Connection, FilterQuery, Model, Types } from 'mongoose';
 import { PaginatedResult } from '@/common/interceptors/response.interceptor';
@@ -14,6 +16,8 @@ import {
   CounterDocument,
   generateNextFormattedCode,
   generateNextGroupEnrollmentNumber,
+  reserveFormattedCodeRange,
+  reserveGroupEnrollmentNumberRange,
 } from '@/common/schemas/counter.schema';
 import { BusinessClockService } from '@/common/services/business-clock.service';
 import { AuthenticatedUser } from '@/common/types/authenticated-user.types';
@@ -22,13 +26,20 @@ import { assertValidObjectId, isMongoDuplicateKeyError } from '@/common/utils/mo
 import { buildPaginationMeta, normalizePagination } from '@/common/utils/pagination.util';
 import { runInTransaction } from '@/common/utils/transaction.util';
 import { DomainEventAction, publishDomainEvent } from '@/common/events/domain-events';
+import { AuditService } from '@/modules/audit/audit.service';
+import { AuditAction, AuditEntityType } from '@/modules/audit/enums/audit-action.enum';
+import { BulkCreateEnrollmentDto } from '@/modules/enrollments/dto/bulk-create-enrollment.dto';
 import { CreateEnrollmentDto } from '@/modules/enrollments/dto/create-enrollment.dto';
 import { EnrollmentQueryDto } from '@/modules/enrollments/dto/enrollment-query.dto';
 import { PreviewLateJoiningDto } from '@/modules/enrollments/dto/preview-late-joining.dto';
 import { UpdateEnrollmentDto } from '@/modules/enrollments/dto/update-enrollment.dto';
-import { EnrollmentStatus } from '@/modules/enrollments/enums/enrollment-status.enum';
+import {
+  EnrollmentPayoutStatus,
+  EnrollmentStatus,
+} from '@/modules/enrollments/enums/enrollment-status.enum';
 import { Enrollment, EnrollmentDocument } from '@/modules/enrollments/schemas/enrollment.schema';
 import {
+  BulkEnrollmentResult,
   EnrollmentDetailsView,
   toSafeEnrollment,
 } from '@/modules/enrollments/types/enrollment.types';
@@ -43,6 +54,10 @@ import {
 import { MemberStatus } from '@/modules/members/enums/member-status.enum';
 import { Member, MemberDocument } from '@/modules/members/schemas/member.schema';
 import { ObligationsService } from '@/modules/obligations/obligations.service';
+import {
+  PaymentIdempotency,
+  PaymentIdempotencyDocument,
+} from '@/modules/payments/schemas/payment-idempotency.schema';
 import { UserRole } from '@/modules/users/enums/user-role.enum';
 
 @Injectable()
@@ -57,6 +72,11 @@ export class EnrollmentsService {
     @InjectModel(Counter.name) private readonly counterModel: Model<CounterDocument>,
     private readonly obligationsService: ObligationsService,
     @Optional() clock?: BusinessClockService,
+    @Optional()
+    @InjectModel(PaymentIdempotency.name)
+    private readonly idempotencyModel?: Model<PaymentIdempotencyDocument>,
+    @Optional() private readonly auditService?: AuditService,
+    @Optional() private readonly configService?: ConfigService,
   ) {
     this.clock = clock ?? new BusinessClockService();
   }
@@ -178,6 +198,305 @@ export class EnrollmentsService {
     });
 
     return this.buildEnrollmentView(createdDoc.created, createdDoc.member, createdDoc.group);
+  }
+
+  async createBulk(
+    groupId: string,
+    dto: BulkCreateEnrollmentDto,
+    idempotencyKeyHeader: string | undefined,
+    actorUserId: string,
+  ): Promise<BulkEnrollmentResult> {
+    const idempotencyKey = this.requireIdempotencyKey(idempotencyKeyHeader);
+    const groupObjectId = assertValidObjectId(groupId, 'group ID');
+
+    if (!Array.isArray(dto.members) || dto.members.length === 0) {
+      throw new BadRequestException('At least one member must be selected for bulk enrollment.');
+    }
+
+    const maxMembers = this.configService?.get<number>('app.bulkEnrollmentMaxMembers', 50) ?? 50;
+    const maxChitsPerMember =
+      this.configService?.get<number>('app.bulkEnrollmentMaxChitsPerMember', 10) ?? 10;
+    const maxTotalChits =
+      this.configService?.get<number>('app.bulkEnrollmentMaxTotalChits', 200) ?? 200;
+
+    if (dto.members.length > maxMembers) {
+      throw new BadRequestException(
+        `Bulk enrollment allows at most ${maxMembers} distinct members per submission (received ${dto.members.length}). Please split into multiple batches.`,
+      );
+    }
+
+    const seenMemberIds = new Set<string>();
+    let totalChitsRequested = 0;
+
+    const normalizedItems = dto.members.map((item) => {
+      const memberObjectId = assertValidObjectId(item.memberId, 'member ID');
+      const memberKey = memberObjectId.toString();
+      if (seenMemberIds.has(memberKey)) {
+        throw new BadRequestException(
+          `Duplicate member "${memberKey}" in bulk enrollment payload. Specify total chitCount on a single row per member.`,
+        );
+      }
+      seenMemberIds.add(memberKey);
+
+      if (!Number.isInteger(item.chitCount) || item.chitCount < 1) {
+        throw new BadRequestException(
+          `chitCount for member "${memberKey}" must be a positive integer of at least 1.`,
+        );
+      }
+      if (item.chitCount > maxChitsPerMember) {
+        throw new BadRequestException(
+          `chitCount (${item.chitCount}) for member "${memberKey}" exceeds the operational limit of ${maxChitsPerMember} new chits per member per submission.`,
+        );
+      }
+      if (!Number.isInteger(item.joiningMonthNumber) || item.joiningMonthNumber < 1) {
+        throw new BadRequestException(
+          `joiningMonthNumber for member "${memberKey}" must be an integer >= 1.`,
+        );
+      }
+
+      totalChitsRequested += item.chitCount;
+      return {
+        memberObjectId,
+        memberId: memberKey,
+        chitCount: item.chitCount,
+        joiningMonthNumber: item.joiningMonthNumber,
+        enrolledAt: item.enrolledAt ? new Date(item.enrolledAt) : null,
+      };
+    });
+
+    if (totalChitsRequested > maxTotalChits) {
+      throw new BadRequestException(
+        `Total new chits (${totalChitsRequested}) exceeds the operational limit of ${maxTotalChits} enrollments per submission. Please split into smaller batches.`,
+      );
+    }
+
+    const requestHash = this.computeBulkEnrollmentHash(groupObjectId.toString(), normalizedItems);
+    const operationKey = `BULK_ENROLL:${groupObjectId.toString()}:${idempotencyKey}`;
+
+    try {
+      return await runInTransaction(this.connection, async (session) => {
+        if (this.idempotencyModel) {
+          const existingRecord = await this.idempotencyModel
+            .findOne({ operationKey }, null, { session })
+            .exec();
+          if (existingRecord) {
+            if (existingRecord.requestHash !== requestHash) {
+              throw new ConflictException(
+                'Idempotency-Key was already used with a different bulk enrollment payload.',
+              );
+            }
+            return existingRecord.responseSnapshot as unknown as BulkEnrollmentResult;
+          }
+        }
+
+        const memberObjectIds = normalizedItems.map((i) => i.memberObjectId);
+        const [group, memberDocs] = await Promise.all([
+          this.groupModel.findById(groupObjectId, null, { session }).exec(),
+          this.memberModel.find({ _id: { $in: memberObjectIds } }, null, { session }).exec(),
+        ]);
+
+        if (!group) {
+          throw new NotFoundException('Group not found.');
+        }
+        if (group.type === GroupType.ELA_CHIT) {
+          throw new BadRequestException(
+            'Enrollments for ELA_CHIT groups are disabled pending approved auction and financial policies.',
+          );
+        }
+        if (group.status !== GroupStatus.DRAFT && group.status !== GroupStatus.ACTIVE) {
+          throw new BadRequestException(
+            `Enrollments are permitted only in DRAFT or ACTIVE groups (current status: ${group.status}).`,
+          );
+        }
+
+        const memberMap = new Map(memberDocs.map((m) => [m._id.toString(), m]));
+        for (const item of normalizedItems) {
+          const member = memberMap.get(item.memberId);
+          if (!member) {
+            throw new NotFoundException(`Member "${item.memberId}" was not found.`);
+          }
+          if (member.status !== MemberStatus.ACTIVE) {
+            throw new BadRequestException(
+              `Member ${member.name} (${member.memberCode}) is ${member.status}. Only ACTIVE members can be enrolled.`,
+            );
+          }
+          if (item.joiningMonthNumber > group.durationMonths) {
+            throw new BadRequestException(
+              `joiningMonthNumber (${item.joiningMonthNumber}) for ${member.name} (${member.memberCode}) exceeds group duration ${group.durationMonths}.`,
+            );
+          }
+        }
+
+        const [enrollmentCodes, enrollmentNumbers] = await Promise.all([
+          reserveFormattedCodeRange(
+            this.counterModel,
+            'ENROLLMENT',
+            'ENR',
+            totalChitsRequested,
+            session,
+          ),
+          reserveGroupEnrollmentNumberRange(
+            this.counterModel,
+            groupObjectId.toString(),
+            totalChitsRequested,
+            session,
+          ),
+        ]);
+
+        const now = new Date();
+        const actorObjectId = new Types.ObjectId(actorUserId);
+        const docsToInsert: Array<Record<string, unknown>> = [];
+        let cursorIdx = 0;
+
+        for (const item of normalizedItems) {
+          const enrolledAt = item.enrolledAt ?? now;
+          for (let c = 0; c < item.chitCount; c += 1) {
+            docsToInsert.push({
+              enrollmentCode: enrollmentCodes[cursorIdx],
+              enrollmentNumber: enrollmentNumbers[cursorIdx],
+              memberId: item.memberObjectId,
+              groupId: groupObjectId,
+              enrolledAt,
+              joiningMonthNumber: item.joiningMonthNumber,
+              status: EnrollmentStatus.ACTIVE,
+              payoutStatus: EnrollmentPayoutStatus.NOT_RECEIVED,
+              confirmedPayoutMonth: null,
+              createdBy: actorObjectId,
+              updatedBy: actorObjectId,
+            });
+            cursorIdx += 1;
+          }
+        }
+
+        const createdDocs = await this.enrollmentModel.insertMany(docsToInsert, {
+          session,
+          ordered: true,
+        });
+
+        let obligationsCreated = 0;
+        if (group.status === GroupStatus.ACTIVE && group.type === GroupType.FIXED_CHIT) {
+          const oblRes = await this.obligationsService.generateForEnrollmentsBatchInSession(
+            group,
+            createdDocs,
+            actorUserId,
+            session,
+            false,
+          );
+          obligationsCreated = oblRes.createdCount;
+        }
+
+        const result: BulkEnrollmentResult = {
+          groupId: groupObjectId.toString(),
+          groupName: group.name,
+          membersProcessed: normalizedItems.length,
+          enrollmentsCreated: createdDocs.length,
+          obligationsCreated,
+          createdEnrollments: createdDocs.map((doc) => ({
+            memberId: doc.memberId.toString(),
+            enrollmentId: doc._id.toString(),
+            enrollmentCode: doc.enrollmentCode,
+            enrollmentNumber: doc.enrollmentNumber,
+            joiningMonthNumber: doc.joiningMonthNumber,
+          })),
+        };
+
+        const affectedMemberIds = normalizedItems.map((i) => i.memberId);
+        const afterState = {
+          groupCode: group.groupCode,
+          groupName: group.name,
+          membersProcessed: normalizedItems.length,
+          enrollmentsCreated: createdDocs.length,
+          obligationsCreated,
+          memberBreakdown: normalizedItems.map((i) => ({
+            memberId: i.memberId,
+            chitCount: i.chitCount,
+            joiningMonthNumber: i.joiningMonthNumber,
+          })),
+        };
+
+        if (this.auditService) {
+          await this.auditService.record(
+            {
+              action: AuditAction.BULK_ENROLLMENT_CREATED,
+              entityType: AuditEntityType.GROUP,
+              entityId: group._id.toString(),
+              actorUserId,
+              actorRole: UserRole.ADMIN,
+              groupId: group._id.toString(),
+              affectedMemberIds,
+              afterState,
+            },
+            session,
+          );
+        } else {
+          publishDomainEvent(session, {
+            action: DomainEventAction.REGULAR_ENROLLMENTS_BULK_CREATED,
+            entityType: 'GROUP',
+            entityId: group._id.toString(),
+            actorUserId,
+            actorRole: UserRole.ADMIN,
+            groupId: group._id.toString(),
+            affectedMemberIds,
+            afterState,
+          });
+        }
+
+        if (this.idempotencyModel) {
+          await this.idempotencyModel.create(
+            [
+              {
+                operationKey,
+                requestHash,
+                responseSnapshot: result as unknown as Record<string, unknown>,
+              },
+            ],
+            { session },
+          );
+        }
+
+        return result;
+      });
+    } catch (error: unknown) {
+      if (isMongoDuplicateKeyError(error)) {
+        throw new ConflictException(
+          'Concurrent enrollment or idempotency conflict occurred. Please verify enrollments and retry if needed.',
+        );
+      }
+      throw error;
+    }
+  }
+
+  private requireIdempotencyKey(header: string | undefined): string {
+    const trimmed = header?.trim();
+    if (!trimmed || trimmed.length < 8 || trimmed.length > 128) {
+      throw new BadRequestException(
+        'Idempotency-Key header (8–128 characters) is required for bulk enrollment.',
+      );
+    }
+    return trimmed;
+  }
+
+  private computeBulkEnrollmentHash(
+    groupId: string,
+    items: Array<{
+      memberId: string;
+      chitCount: number;
+      joiningMonthNumber: number;
+      enrolledAt: Date | null;
+    }>,
+  ): string {
+    const canonical = {
+      groupId,
+      members: [...items]
+        .sort((a, b) => a.memberId.localeCompare(b.memberId))
+        .map((i) => ({
+          memberId: i.memberId,
+          chitCount: i.chitCount,
+          joiningMonthNumber: i.joiningMonthNumber,
+          enrolledAt: i.enrolledAt ? i.enrolledAt.toISOString() : null,
+        })),
+    };
+    return createHash('sha256').update(JSON.stringify(canonical)).digest('hex');
   }
 
   async findAll(query: EnrollmentQueryDto): Promise<PaginatedResult<EnrollmentDetailsView>> {

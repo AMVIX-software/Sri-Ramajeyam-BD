@@ -12,6 +12,7 @@ import {
   Counter,
   CounterDocument,
   generateNextFormattedCode,
+  reserveFormattedCodeRange,
 } from '@/common/schemas/counter.schema';
 import { BusinessClockService } from '@/common/services/business-clock.service';
 import { AuthenticatedUser } from '@/common/types/authenticated-user.types';
@@ -300,6 +301,131 @@ export class ObligationsService {
     }
 
     return { createdCount, skippedExistingCount, createdObligationIds };
+  }
+
+  /**
+   * Batch-generates monthly obligations for newly created enrollments in an ACTIVE FIXED_CHIT group
+   * inside an existing MongoDB transaction using a single atomic counter reservation and insertMany.
+   */
+  async generateForEnrollmentsBatchInSession(
+    group: GroupDocument,
+    enrollments: Array<
+      Pick<
+        EnrollmentDocument,
+        '_id' | 'memberId' | 'joiningMonthNumber' | 'confirmedPayoutMonth' | 'enrollmentCode'
+      >
+    >,
+    actorUserId: string,
+    session: ClientSession,
+    writeAudit = true,
+  ): Promise<{ createdCount: number; createdObligationIds: string[] }> {
+    if (
+      group.type !== GroupType.FIXED_CHIT ||
+      group.status !== GroupStatus.ACTIVE ||
+      enrollments.length === 0
+    ) {
+      return { createdCount: 0, createdObligationIds: [] };
+    }
+    if (
+      group.initialPayoutPaise === null ||
+      group.baseContributionPaise === null ||
+      group.monthlyInterestPaise === null
+    ) {
+      throw new BadRequestException('Group is missing required fixed chit configuration.');
+    }
+
+    const config: FixedChitConfig = {
+      initialPayoutPaise: group.initialPayoutPaise,
+      baseContributionPaise: group.baseContributionPaise,
+      monthlyInterestPaise: group.monthlyInterestPaise,
+      durationMonths: group.durationMonths,
+      startMonth: group.startMonth,
+      dueDay: group.dueDay,
+    };
+
+    let totalObligations = 0;
+    for (const enrollment of enrollments) {
+      const upper = Math.min(group.durationMonths, Math.max(0, enrollment.joiningMonthNumber));
+      totalObligations += upper;
+    }
+
+    if (totalObligations === 0) {
+      return { createdCount: 0, createdObligationIds: [] };
+    }
+
+    const codes = await reserveFormattedCodeRange(
+      this.counterModel,
+      'OBLIGATION',
+      'OBL',
+      totalObligations,
+      session,
+    );
+
+    const monthMetaCache = new Map<number, { obligationMonth: string; dueDate: string }>();
+    const docsToInsert: Array<Record<string, unknown>> = [];
+    let codeIndex = 0;
+
+    for (const enrollment of enrollments) {
+      const boundedUpper = Math.min(
+        group.durationMonths,
+        Math.max(0, enrollment.joiningMonthNumber),
+      );
+      for (let monthNumber = 1; monthNumber <= boundedUpper; monthNumber += 1) {
+        let monthMeta = monthMetaCache.get(monthNumber);
+        if (!monthMeta) {
+          monthMeta = {
+            obligationMonth: addCalendarMonthsToYearMonth(group.startMonth, monthNumber - 1),
+            dueDate: generateScheduleDueDate(group.startMonth, monthNumber, group.dueDay),
+          };
+          monthMetaCache.set(monthNumber, monthMeta);
+        }
+        const amounts = computeObligationAmounts(
+          config,
+          monthNumber,
+          enrollment.confirmedPayoutMonth ?? null,
+        );
+        docsToInsert.push({
+          obligationCode: codes[codeIndex++],
+          enrollmentId: enrollment._id,
+          memberId: enrollment.memberId,
+          groupId: group._id,
+          monthNumber,
+          obligationMonth: monthMeta.obligationMonth,
+          dueDate: monthMeta.dueDate,
+          baseContributionPaise: amounts.baseContributionPaise,
+          additionalContributionPaise: amounts.additionalContributionPaise,
+          totalDuePaise: amounts.totalDuePaise,
+          paidAmountPaise: 0,
+          paymentStatus: ObligationPaymentStatus.UNPAID,
+          calculationVersion: 1,
+        });
+      }
+    }
+
+    const createdDocs = await this.obligationModel.insertMany(docsToInsert, {
+      session,
+      ordered: true,
+    });
+    const createdObligationIds = createdDocs.map((d) => d._id.toString());
+
+    if (writeAudit && createdDocs.length > 0) {
+      await this.auditService.record(
+        {
+          action: AuditAction.OBLIGATIONS_GENERATED,
+          entityType: AuditEntityType.OBLIGATION,
+          entityId: group._id.toString(),
+          actorUserId,
+          groupId: group._id.toString(),
+          afterState: {
+            batchEnrollmentsCount: enrollments.length,
+            createdCount: createdDocs.length,
+          },
+        },
+        session,
+      );
+    }
+
+    return { createdCount: createdDocs.length, createdObligationIds };
   }
 
   async findAll(query: ObligationQueryDto): Promise<PaginatedResult<SafeObligation>> {

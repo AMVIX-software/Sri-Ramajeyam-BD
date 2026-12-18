@@ -33,6 +33,7 @@ import { ObligationsModule } from '@/modules/obligations/obligations.module';
 import { PaymentsModule } from '@/modules/payments/payments.module';
 import { PayoutRequestsModule } from '@/modules/payout-requests/payout-requests.module';
 import { PayoutsModule } from '@/modules/payouts/payouts.module';
+import { RealtimeModule } from '@/modules/realtime/realtime.module';
 import { ReceiptsModule } from '@/modules/receipts/receipts.module';
 import { ReportsModule } from '@/modules/reports/reports.module';
 import { ReportingFoundationModule } from '@/modules/reports/reporting-foundation.module';
@@ -97,6 +98,7 @@ import { UsersModule } from '@/modules/users/users.module';
     SettingsModule,
     NotificationsModule,
     AnnouncementsModule,
+    RealtimeModule,
   ],
   providers: [
     {

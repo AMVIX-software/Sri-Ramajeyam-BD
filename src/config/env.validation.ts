@@ -184,6 +184,31 @@ export class EnvironmentVariables {
   @Min(100)
   @Max(50000)
   REPORT_EXPORT_MAX_ROWS = 5000;
+
+  @IsOptional()
+  @Type(() => Number)
+  @IsInt()
+  @Min(1)
+  @Max(200)
+  BULK_ENROLLMENT_MAX_MEMBERS = 50;
+
+  @IsOptional()
+  @Type(() => Number)
+  @IsInt()
+  @Min(1)
+  @Max(50)
+  BULK_ENROLLMENT_MAX_CHITS_PER_MEMBER = 10;
+
+  @IsOptional()
+  @Type(() => Number)
+  @IsInt()
+  @Min(1)
+  @Max(1000)
+  BULK_ENROLLMENT_MAX_TOTAL_CHITS = 200;
+
+  @IsOptional()
+  @IsBooleanString()
+  SOCKET_IO_ENABLED = 'true';
 }
 
 const PRODUCTION_MIN_SECRET_LENGTH = 32;

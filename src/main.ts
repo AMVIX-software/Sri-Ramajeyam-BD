@@ -11,6 +11,7 @@ import { parseAllowedOrigins, validateTrustProxy } from '@/config/env.validation
 import { HttpExceptionFilter } from '@/common/filters/http-exception.filter';
 import { ResponseInterceptor } from '@/common/interceptors/response.interceptor';
 import { REFRESH_COOKIE_NAME } from '@/modules/auth/auth.controller';
+import { AuthenticatedSocketIoAdapter } from '@/modules/realtime/socket-io.adapter';
 
 async function bootstrap(): Promise<void> {
   const app = await NestFactory.create<NestExpressApplication>(AppModule);
@@ -63,6 +64,7 @@ async function bootstrap(): Promise<void> {
 
   app.useGlobalFilters(new HttpExceptionFilter());
   app.useGlobalInterceptors(new ResponseInterceptor());
+  app.useWebSocketAdapter(new AuthenticatedSocketIoAdapter(app));
   app.enableShutdownHooks();
 
   if (swaggerEnabled) {

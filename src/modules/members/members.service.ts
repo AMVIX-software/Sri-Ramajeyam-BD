@@ -21,19 +21,27 @@ import {
 import { buildPaginationMeta, normalizePagination } from '@/common/utils/pagination.util';
 import { normalizeIndianPhoneNumber } from '@/common/utils/phone-number.util';
 import { runInTransaction } from '@/common/utils/transaction.util';
+import { DomainEventAction, publishDomainEvent } from '@/common/events/domain-events';
 import { OCCUPIED_ENROLLMENT_STATUSES } from '@/modules/enrollments/enums/enrollment-status.enum';
 import { Enrollment, EnrollmentDocument } from '@/modules/enrollments/schemas/enrollment.schema';
 import { Group, GroupDocument } from '@/modules/groups/schemas/group.schema';
 import { CreateMemberDto } from '@/modules/members/dto/create-member.dto';
 import { EnableMemberLoginDto } from '@/modules/members/dto/enable-member-login.dto';
 import { MemberQueryDto } from '@/modules/members/dto/member-query.dto';
+import { MemberSearchQueryDto } from '@/modules/members/dto/member-search-query.dto';
 import { UpdateMemberDto } from '@/modules/members/dto/update-member.dto';
 import { MemberStatus } from '@/modules/members/enums/member-status.enum';
-import { Member, MemberDocument } from '@/modules/members/schemas/member.schema';
+import {
+  buildMemberSearchMetadata,
+  Member,
+  MemberDocument,
+} from '@/modules/members/schemas/member.schema';
 import {
   MemberDetailsView,
   MemberGroupEnrollmentItem,
   MemberGroupSummaryItem,
+  MemberSearchItem,
+  MemberSearchPage,
   SafeMember,
   toSafeMember,
 } from '@/modules/members/types/member.types';
@@ -106,6 +114,11 @@ export class MembersService {
       );
 
       try {
+        const searchMeta = buildMemberSearchMetadata({
+          name: dto.name.trim(),
+          memberCode,
+          phoneNumber: normalizedPhone,
+        });
         const [created] = await this.memberModel.create(
           [
             {
@@ -121,6 +134,8 @@ export class MembersService {
               joinedAt: dto.joinedAt ? new Date(dto.joinedAt) : new Date(),
               status: MemberStatus.ACTIVE,
               notes: dto.notes ? dto.notes.trim() : null,
+              nameLower: searchMeta.nameLower,
+              searchPrefixes: searchMeta.searchPrefixes,
               createdBy: new Types.ObjectId(actorUserId),
               updatedBy: new Types.ObjectId(actorUserId),
             },
@@ -131,6 +146,15 @@ export class MembersService {
         if (!created) {
           throw new Error('Failed to create member profile.');
         }
+
+        publishDomainEvent(session, {
+          action: DomainEventAction.MEMBER_CREATED,
+          entityType: 'MEMBER',
+          entityId: created._id.toString(),
+          actorUserId,
+          memberId: created._id.toString(),
+          afterState: { memberCode: created.memberCode, status: created.status },
+        });
 
         return toSafeMember(created, loginEnabled);
       } catch (error: unknown) {
@@ -202,6 +226,109 @@ export class MembersService {
     };
   }
 
+  /**
+   * Cursor-paginated, index-backed member search for bulk enrollment and selector modals.
+   * Projects only selector-required fields and computes existing group enrollment counts in one $in aggregation.
+   */
+  async search(query: MemberSearchQueryDto): Promise<MemberSearchPage> {
+    const limit = Math.min(50, Math.max(1, Number(query.limit ?? 20)));
+    const groupObjectId = query.groupId ? assertValidObjectId(query.groupId, 'group ID') : null;
+    const rawSearch = (query.q ?? query.search ?? '').trim();
+
+    const andClauses: FilterQuery<MemberDocument>[] = [];
+    if (query.status) {
+      andClauses.push({ status: query.status });
+    }
+
+    if (rawSearch.length > 0) {
+      const normalized = rawSearch.toLowerCase();
+      const prefixPattern = new RegExp(`^${escapeRegex(normalized)}`);
+      const upperCodePrefix = new RegExp(`^${escapeRegex(rawSearch.toUpperCase())}`);
+      const digitsOnly = rawSearch.replace(/\D/g, '');
+
+      const legacyOr: FilterQuery<MemberDocument>[] = [
+        { name: new RegExp(`^${escapeRegex(rawSearch)}`, 'i') },
+        { memberCode: upperCodePrefix },
+      ];
+      if (digitsOnly.length >= 2) {
+        legacyOr.push({ phoneNumber: new RegExp(`^(\\+91)?${escapeRegex(digitsOnly)}`) });
+      }
+
+      andClauses.push({
+        $or: [
+          { searchPrefixes: prefixPattern },
+          { searchPrefixes: { $exists: false }, $or: legacyOr },
+        ],
+      });
+    }
+
+    if (query.cursor) {
+      const decoded = decodeMemberSearchCursor(query.cursor);
+      andClauses.push({
+        $or: [
+          { name: { $gt: decoded.name } },
+          { name: decoded.name, _id: { $gt: new Types.ObjectId(decoded.id) } },
+        ],
+      });
+    }
+
+    const filter: FilterQuery<MemberDocument> =
+      andClauses.length === 0
+        ? {}
+        : andClauses.length === 1
+          ? andClauses[0]!
+          : { $and: andClauses };
+
+    const docs = await this.memberModel
+      .find(filter, { _id: 1, memberCode: 1, name: 1, phoneNumber: 1, status: 1 })
+      .sort({ name: 1, _id: 1 })
+      .limit(limit + 1)
+      .lean()
+      .exec();
+
+    const hasMore = docs.length > limit;
+    const pageDocs = hasMore ? docs.slice(0, limit) : docs;
+
+    const existingCountsMap = new Map<string, number>();
+    if (groupObjectId && pageDocs.length > 0) {
+      const counts = await this.enrollmentModel
+        .aggregate<{ _id: Types.ObjectId; count: number }>([
+          {
+            $match: {
+              groupId: groupObjectId,
+              memberId: { $in: pageDocs.map((d) => d._id) },
+              status: { $in: OCCUPIED_ENROLLMENT_STATUSES },
+            },
+          },
+          { $group: { _id: '$memberId', count: { $sum: 1 } } },
+        ])
+        .exec();
+      for (const row of counts) {
+        existingCountsMap.set(row._id.toString(), row.count);
+      }
+    }
+
+    const items: MemberSearchItem[] = pageDocs.map((doc) => ({
+      id: doc._id.toString(),
+      memberCode: doc.memberCode,
+      name: doc.name,
+      phoneNumber: doc.phoneNumber,
+      status: doc.status,
+      existingGroupEnrollmentCount: existingCountsMap.get(doc._id.toString()) ?? 0,
+    }));
+
+    const lastDoc = pageDocs[pageDocs.length - 1];
+    const nextCursor =
+      hasMore && lastDoc ? encodeMemberSearchCursor(lastDoc.name, lastDoc._id.toString()) : null;
+
+    return {
+      items,
+      nextCursor,
+      hasMore,
+      limit,
+    };
+  }
+
   async findMe(userId: string): Promise<MemberDetailsView> {
     const userObjectId = assertValidObjectId(userId, 'user ID');
     const member = await this.memberModel.findOne({ userId: userObjectId }).exec();
@@ -266,6 +393,14 @@ export class MembersService {
 
       member.updatedBy = new Types.ObjectId(actorUserId);
 
+      const searchMeta = buildMemberSearchMetadata({
+        name: member.name,
+        memberCode: member.memberCode,
+        phoneNumber: member.phoneNumber,
+      });
+      member.nameLower = searchMeta.nameLower;
+      member.searchPrefixes = searchMeta.searchPrefixes;
+
       try {
         const saved = await member.save({ session });
 
@@ -282,6 +417,15 @@ export class MembersService {
             session,
           );
         }
+
+        publishDomainEvent(session, {
+          action: DomainEventAction.MEMBER_UPDATED,
+          entityType: 'MEMBER',
+          entityId: saved._id.toString(),
+          actorUserId,
+          memberId: saved._id.toString(),
+          afterState: { memberCode: saved.memberCode, status: saved.status },
+        });
 
         const linkedUser = saved.userId
           ? await this.usersService.findUserByIdRaw(saved.userId.toString(), session)
@@ -333,6 +477,15 @@ export class MembersService {
           session,
         );
       }
+
+      publishDomainEvent(session, {
+        action: DomainEventAction.MEMBER_UPDATED,
+        entityType: 'MEMBER',
+        entityId: saved._id.toString(),
+        actorUserId,
+        memberId: saved._id.toString(),
+        afterState: { memberCode: saved.memberCode, status: saved.status },
+      });
 
       const linkedUser = saved.userId
         ? await this.usersService.findUserByIdRaw(saved.userId.toString(), session)
@@ -593,5 +746,28 @@ export class MembersService {
       totalEnrollments: occupiedEnrollments.length,
       groups: groupedList,
     };
+  }
+}
+
+function encodeMemberSearchCursor(name: string, id: string): string {
+  return Buffer.from(JSON.stringify({ n: name, id }), 'utf8').toString('base64url');
+}
+
+function decodeMemberSearchCursor(cursor: string): { name: string; id: string } {
+  try {
+    const parsed = JSON.parse(Buffer.from(cursor, 'base64url').toString('utf8')) as {
+      n?: unknown;
+      id?: unknown;
+    };
+    if (
+      typeof parsed.n !== 'string' ||
+      typeof parsed.id !== 'string' ||
+      !Types.ObjectId.isValid(parsed.id)
+    ) {
+      throw new Error('Malformed cursor payload.');
+    }
+    return { name: parsed.n, id: parsed.id };
+  } catch {
+    throw new BadRequestException('Invalid member search cursor.');
   }
 }

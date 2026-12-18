@@ -7,10 +7,15 @@ import { AuthenticatedUser } from '@/common/types/authenticated-user.types';
 import { CreateMemberDto } from '@/modules/members/dto/create-member.dto';
 import { EnableMemberLoginDto } from '@/modules/members/dto/enable-member-login.dto';
 import { MemberQueryDto } from '@/modules/members/dto/member-query.dto';
+import { MemberSearchQueryDto } from '@/modules/members/dto/member-search-query.dto';
 import { UpdateMemberStatusDto } from '@/modules/members/dto/update-member-status.dto';
 import { UpdateMemberDto } from '@/modules/members/dto/update-member.dto';
 import { MemberEnrollmentListItem, MembersService } from '@/modules/members/members.service';
-import { MemberDetailsView, SafeMember } from '@/modules/members/types/member.types';
+import {
+  MemberDetailsView,
+  MemberSearchPage,
+  SafeMember,
+} from '@/modules/members/types/member.types';
 import { UserRole } from '@/modules/users/enums/user-role.enum';
 
 @ApiTags('Members')
@@ -47,6 +52,23 @@ export class MembersController {
   @ApiResponse({ status: 200, description: 'Members retrieved successfully' })
   findAll(@Query() query: MemberQueryDto): Promise<PaginatedResult<SafeMember>> {
     return this.membersService.findAll(query);
+  }
+
+  @Get('search')
+  @Roles(UserRole.ADMIN)
+  @ApiOperation({
+    summary:
+      'Cursor-paginated, index-backed member search for bulk enrollment selector (Admin only)',
+  })
+  @ApiResponse({ status: 200, description: 'Matching members page retrieved successfully' })
+  async search(
+    @Query() query: MemberSearchQueryDto,
+  ): Promise<{ message: string; data: MemberSearchPage }> {
+    const data = await this.membersService.search(query);
+    return {
+      message: 'Members retrieved successfully',
+      data,
+    };
   }
 
   @Get('me')

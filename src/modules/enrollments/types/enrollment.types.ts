@@ -48,6 +48,23 @@ export interface EnrollmentDetailsView extends SafeEnrollment {
   lateEnrollmentPreview: LateEnrollmentCalculationResult | null;
 }
 
+export interface BulkCreatedEnrollmentRef {
+  memberId: string;
+  enrollmentId: string;
+  enrollmentCode: string;
+  enrollmentNumber: number;
+  joiningMonthNumber: number;
+}
+
+export interface BulkEnrollmentResult {
+  groupId: string;
+  groupName: string;
+  membersProcessed: number;
+  enrollmentsCreated: number;
+  obligationsCreated: number;
+  createdEnrollments: BulkCreatedEnrollmentRef[];
+}
+
 export function toSafeEnrollment(enrollment: EnrollmentDocument): SafeEnrollment {
   const payoutMonth = enrollment.confirmedPayoutMonth ?? null;
   return {

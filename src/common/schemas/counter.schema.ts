@@ -40,7 +40,8 @@ export type EntityCounterKey =
   | 'FUND_CHIT_SETTLEMENT_PAYMENT'
   | 'FUND_CHIT_EARLY_EXIT'
   | 'FUND_CHIT_EXPENSE'
-  | 'ANNOUNCEMENT';
+  | 'ANNOUNCEMENT'
+  | 'DASHBOARD_SNAPSHOT';
 
 export type EntityCodePrefix =
   | 'MEM'
@@ -128,6 +129,61 @@ export async function generateNextGroupEnrollmentNumber(
     .exec();
 
   return updated?.seq ?? 1;
+}
+
+/**
+ * Atomically reserves a contiguous block of formatted codes in ONE MongoDB $inc round-trip.
+ */
+export async function reserveFormattedCodeRange(
+  counterModel: Model<CounterDocument>,
+  counterKey: EntityCounterKey,
+  prefix: EntityCodePrefix,
+  count: number,
+  session?: ClientSession,
+): Promise<string[]> {
+  if (count <= 0) return [];
+  const updated = await counterModel
+    .findOneAndUpdate(
+      { _id: counterKey },
+      { $inc: { seq: count } },
+      { upsert: true, new: true, session },
+    )
+    .exec();
+
+  const endSeq = updated?.seq ?? count;
+  const startSeq = endSeq - count + 1;
+  const codes: string[] = [];
+  for (let seq = startSeq; seq <= endSeq; seq += 1) {
+    codes.push(`${prefix}-${String(seq).padStart(4, '0')}`);
+  }
+  return codes;
+}
+
+/**
+ * Atomically reserves a contiguous range of per-group sequential enrollment numbers.
+ */
+export async function reserveGroupEnrollmentNumberRange(
+  counterModel: Model<CounterDocument>,
+  groupId: string,
+  count: number,
+  session?: ClientSession,
+): Promise<number[]> {
+  if (count <= 0) return [];
+  const updated = await counterModel
+    .findOneAndUpdate(
+      { _id: `GROUP_ENROLLMENT_${groupId}` },
+      { $inc: { seq: count } },
+      { upsert: true, new: true, session },
+    )
+    .exec();
+
+  const endSeq = updated?.seq ?? count;
+  const startSeq = endSeq - count + 1;
+  const nums: number[] = [];
+  for (let seq = startSeq; seq <= endSeq; seq += 1) {
+    nums.push(seq);
+  }
+  return nums;
 }
 
 export async function generateNextTermEnrollmentNumber(

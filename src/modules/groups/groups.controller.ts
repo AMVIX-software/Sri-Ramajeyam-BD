@@ -1,5 +1,12 @@
-import { Body, Controller, Get, Param, Patch, Post, Query } from '@nestjs/common';
-import { ApiBearerAuth, ApiOperation, ApiParam, ApiResponse, ApiTags } from '@nestjs/swagger';
+import { Body, Controller, Get, Headers, Param, Patch, Post, Query } from '@nestjs/common';
+import {
+  ApiBearerAuth,
+  ApiHeader,
+  ApiOperation,
+  ApiParam,
+  ApiResponse,
+  ApiTags,
+} from '@nestjs/swagger';
 import { CurrentUser } from '@/common/decorators/current-user.decorator';
 import { Roles } from '@/common/decorators/roles.decorator';
 import { PaginatedResult } from '@/common/interceptors/response.interceptor';
@@ -10,6 +17,9 @@ import {
 } from '@/modules/borrowings/borrowings.service';
 import { BorrowingQueryDto } from '@/modules/borrowings/dto/borrowing.dto';
 import { BorrowingDetailsView } from '@/modules/borrowings/types/borrowing.types';
+import { BulkCreateEnrollmentDto } from '@/modules/enrollments/dto/bulk-create-enrollment.dto';
+import { EnrollmentsService } from '@/modules/enrollments/enrollments.service';
+import { BulkEnrollmentResult } from '@/modules/enrollments/types/enrollment.types';
 import { CreateGroupDto } from '@/modules/groups/dto/create-group.dto';
 import { GroupQueryDto } from '@/modules/groups/dto/group-query.dto';
 import { PreviewElaScheduleDto } from '@/modules/groups/dto/preview-ela-schedule.dto';
@@ -39,6 +49,7 @@ export class GroupsController {
     private readonly ledgerService: LedgerService,
     private readonly reservationsService: FundReservationsService,
     private readonly borrowingsService: BorrowingsService,
+    private readonly enrollmentsService: EnrollmentsService,
   ) {}
 
   @Post('preview-schedule')
@@ -263,6 +274,29 @@ export class GroupsController {
     return {
       message: 'Group enrollments retrieved successfully',
       data: enrollments,
+    };
+  }
+
+  @Post(':id/enrollments/bulk')
+  @Roles(UserRole.ADMIN)
+  @ApiOperation({
+    summary: 'Atomically enroll multiple members with independent chit counts (Admin only)',
+    description:
+      'Creates independent enrollment records per chit and generates applicable monthly obligations for ACTIVE FIXED_CHIT groups inside a single MongoDB transaction.',
+  })
+  @ApiParam({ name: 'id', description: 'MongoDB ObjectId of group' })
+  @ApiHeader({ name: 'Idempotency-Key', required: true, description: 'Unique client retry key' })
+  @ApiResponse({ status: 201, description: 'Bulk enrollment completed successfully' })
+  async bulkEnroll(
+    @Param('id') id: string,
+    @Body() dto: BulkCreateEnrollmentDto,
+    @Headers('idempotency-key') idempotencyKey: string | undefined,
+    @CurrentUser() actor: AuthenticatedUser,
+  ): Promise<{ message: string; data: BulkEnrollmentResult }> {
+    const result = await this.enrollmentsService.createBulk(id, dto, idempotencyKey, actor.userId);
+    return {
+      message: `Enrolled ${result.enrollmentsCreated} chit(s) across ${result.membersProcessed} member(s) successfully`,
+      data: result,
     };
   }
 }
