@@ -53,6 +53,35 @@ export interface CollectionSummaryView {
   enrollmentCount: number;
 }
 
+export interface MemberGroupedCollectionView {
+  member: {
+    id: string;
+    memberCode: string;
+    name: string;
+    phoneNumber: string;
+  };
+  group: {
+    id: string;
+    groupCode: string;
+    name: string;
+    baseContributionPaise: number | null;
+  };
+  referenceMonthIst: string;
+  enrollmentCount: number;
+  unpaidEnrollmentCount: number;
+  currentMonthDuePaise: number;
+  currentMonthOutstandingPaise: number;
+  previousOverduePaise: number;
+  totalDuePaise: number;
+  totalPaidPaise: number;
+  totalOutstandingPaise: number;
+  paidObligationCount: number;
+  partiallyPaidObligationCount: number;
+  unpaidObligationCount: number;
+  overdueObligationCount: number;
+  hasOverdue: boolean;
+}
+
 @Injectable()
 export class CollectionsService {
   private readonly clock: BusinessClockService;
@@ -127,6 +156,169 @@ export class CollectionsService {
       throw new NotFoundException('Member not found.');
     }
     return this.findAll({ ...query, memberId });
+  }
+
+  /**
+   * Returns collection obligations aggregated strictly by (memberId, groupId).
+   * Distinguishes current-month obligations from previous overdue arrears using stored obligation values.
+   * Never multiplies enrollment count blindly by baseContributionPaise (handles post-payout ₹2,400 vs ₹2,100 accurately).
+   */
+  async getMemberGrouped(
+    query: CollectionQueryDto,
+  ): Promise<PaginatedResult<MemberGroupedCollectionView>> {
+    const { page, limit, skip } = normalizePagination(query.page, query.limit);
+    const todayIst = this.clock.getTodayIstIsoDate();
+    const referenceMonthIst = query.obligationMonth ?? this.clock.getCurrentIstYearMonth();
+    const matchFilter = await this.buildObligationFilter(query, todayIst);
+
+    const pipeline: any[] = [
+      { $match: matchFilter },
+      {
+        $addFields: {
+          __outstanding: {
+            $max: [0, { $subtract: ['$totalDuePaise', '$paidAmountPaise'] }],
+          },
+          __isCurrentMonth: { $eq: ['$obligationMonth', referenceMonthIst] },
+          __isPreviousMonth: { $lt: ['$obligationMonth', referenceMonthIst] },
+          __isOverdue: {
+            $and: [
+              { $gt: [{ $subtract: ['$totalDuePaise', '$paidAmountPaise'] }, 0] },
+              { $lt: ['$dueDate', todayIst] },
+            ],
+          },
+        },
+      },
+      {
+        $group: {
+          _id: { memberId: '$memberId', groupId: '$groupId' },
+          enrollmentIds: { $addToSet: '$enrollmentId' },
+          unpaidEnrollmentIds: {
+            $addToSet: {
+              $cond: [{ $gt: ['$__outstanding', 0] }, '$enrollmentId', '$$REMOVE'],
+            },
+          },
+          currentMonthDuePaise: {
+            $sum: { $cond: ['$__isCurrentMonth', '$totalDuePaise', 0] },
+          },
+          currentMonthOutstandingPaise: {
+            $sum: { $cond: ['$__isCurrentMonth', '$__outstanding', 0] },
+          },
+          previousOverduePaise: {
+            $sum: { $cond: ['$__isPreviousMonth', '$__outstanding', 0] },
+          },
+          totalDuePaise: { $sum: '$totalDuePaise' },
+          totalPaidPaise: { $sum: '$paidAmountPaise' },
+          totalOutstandingPaise: { $sum: '$__outstanding' },
+          paidObligationCount: {
+            $sum: { $cond: [{ $eq: ['$paymentStatus', ObligationPaymentStatus.PAID] }, 1, 0] },
+          },
+          partiallyPaidObligationCount: {
+            $sum: {
+              $cond: [{ $eq: ['$paymentStatus', ObligationPaymentStatus.PARTIALLY_PAID] }, 1, 0],
+            },
+          },
+          unpaidObligationCount: {
+            $sum: { $cond: [{ $eq: ['$paymentStatus', ObligationPaymentStatus.UNPAID] }, 1, 0] },
+          },
+          overdueObligationCount: {
+            $sum: { $cond: ['$__isOverdue', 1, 0] },
+          },
+        },
+      },
+      {
+        $lookup: {
+          from: 'members',
+          localField: '_id.memberId',
+          foreignField: '_id',
+          as: 'memberDoc',
+        },
+      },
+      { $unwind: '$memberDoc' },
+      {
+        $lookup: {
+          from: 'groups',
+          localField: '_id.groupId',
+          foreignField: '_id',
+          as: 'groupDoc',
+        },
+      },
+      { $unwind: '$groupDoc' },
+      {
+        $sort: {
+          totalOutstandingPaise: -1,
+          'memberDoc.name': 1,
+          'memberDoc.memberCode': 1,
+          'groupDoc.groupCode': 1,
+        },
+      },
+      {
+        $facet: {
+          rows: [{ $skip: skip }, { $limit: limit }],
+          totalCount: [{ $count: 'count' }],
+        },
+      },
+    ];
+
+    const [facetResult] = await this.obligationModel
+      .aggregate<{
+        rows: Array<{
+          _id: { memberId: Types.ObjectId; groupId: Types.ObjectId };
+          enrollmentIds: Types.ObjectId[];
+          unpaidEnrollmentIds: Types.ObjectId[];
+          currentMonthDuePaise: number;
+          currentMonthOutstandingPaise: number;
+          previousOverduePaise: number;
+          totalDuePaise: number;
+          totalPaidPaise: number;
+          totalOutstandingPaise: number;
+          paidObligationCount: number;
+          partiallyPaidObligationCount: number;
+          unpaidObligationCount: number;
+          overdueObligationCount: number;
+          memberDoc: MemberDocument;
+          groupDoc: GroupDocument;
+        }>;
+        totalCount: Array<{ count: number }>;
+      }>(pipeline)
+      .exec();
+
+    const rows = facetResult?.rows ?? [];
+    const total = facetResult?.totalCount?.[0]?.count ?? 0;
+
+    const items: MemberGroupedCollectionView[] = rows.map((row) => ({
+      member: {
+        id: row.memberDoc._id.toString(),
+        memberCode: row.memberDoc.memberCode,
+        name: row.memberDoc.name,
+        phoneNumber: row.memberDoc.phoneNumber,
+      },
+      group: {
+        id: row.groupDoc._id.toString(),
+        groupCode: row.groupDoc.groupCode,
+        name: row.groupDoc.name,
+        baseContributionPaise: row.groupDoc.baseContributionPaise ?? null,
+      },
+      referenceMonthIst,
+      enrollmentCount: row.enrollmentIds.length,
+      unpaidEnrollmentCount: row.unpaidEnrollmentIds.length,
+      currentMonthDuePaise: row.currentMonthDuePaise,
+      currentMonthOutstandingPaise: row.currentMonthOutstandingPaise,
+      previousOverduePaise: row.previousOverduePaise,
+      totalDuePaise: row.totalDuePaise,
+      totalPaidPaise: row.totalPaidPaise,
+      totalOutstandingPaise: row.totalOutstandingPaise,
+      paidObligationCount: row.paidObligationCount,
+      partiallyPaidObligationCount: row.partiallyPaidObligationCount,
+      unpaidObligationCount: row.unpaidObligationCount,
+      overdueObligationCount: row.overdueObligationCount,
+      hasOverdue: row.overdueObligationCount > 0,
+    }));
+
+    return {
+      items,
+      meta: buildPaginationMeta(page, limit, total),
+      message: 'Member-grouped collections retrieved successfully',
+    };
   }
 
   /**

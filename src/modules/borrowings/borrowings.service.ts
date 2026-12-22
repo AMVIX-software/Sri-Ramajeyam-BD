@@ -59,6 +59,7 @@ import {
   BorrowingStatementQueryDto,
   CreateBorrowingDto,
   RecordBorrowingReceiptDto,
+  UpdateBorrowingDto,
 } from '@/modules/borrowings/dto/borrowing.dto';
 import {
   BORROWING_POLICIES,
@@ -1979,6 +1980,132 @@ export class BorrowingsService {
     };
   }
 
+  /**
+   * Status-aware editing of a borrowing agreement with full before/after audit trail.
+   * Historical financial terms (principal, rate) cannot be modified once money has been drawn.
+   */
+  async update(
+    id: string,
+    dto: UpdateBorrowingDto,
+    actorUserId: string,
+  ): Promise<BorrowingDetailsView> {
+    const objectId = assertValidObjectId(id, 'borrowing ID');
+    const reason = dto.editReason.trim();
+    if (reason.length < 3) {
+      throw new BadRequestException('A valid edit reason (min 3 characters) is required.');
+    }
+
+    await runInTransaction(this.connection, async (session) => {
+      const doc = await this.borrowingModel.findById(objectId, null, { session }).exec();
+      if (!doc) {
+        throw new NotFoundException('Borrowing agreement not found.');
+      }
+
+      if (
+        doc.agreementStatus === BorrowingAgreementStatus.CLOSED ||
+        doc.agreementStatus === BorrowingAgreementStatus.CANCELLED
+      ) {
+        throw new BadRequestException(
+          `Cannot edit borrowing agreement in ${doc.agreementStatus} status.`,
+        );
+      }
+
+      const hasDrawdown = doc.totalReceivedPrincipalPaise > 0;
+      const beforeState = {
+        approvedPrincipalPaise: doc.approvedPrincipalPaise,
+        monthlyInterestRateBps: doc.monthlyInterestRateBps,
+        originalMonthlyInterestPaise: doc.originalMonthlyInterestPaise,
+        interestDueDay: doc.interestDueDay,
+        purpose: doc.purpose,
+        agreementStatus: doc.agreementStatus,
+      };
+
+      const changingFinancialTerms =
+        dto.approvedPrincipalPaise !== undefined ||
+        dto.monthlyInterestRateBps !== undefined ||
+        dto.originalMonthlyInterestPaise !== undefined;
+
+      if (hasDrawdown && changingFinancialTerms) {
+        throw new BadRequestException(
+          'Principal and interest rate cannot be modified after cash has already been drawn. You may only update purpose or due day.',
+        );
+      }
+
+      if (!hasDrawdown && dto.approvedPrincipalPaise !== undefined) {
+        assertSafePositivePaise(dto.approvedPrincipalPaise, 'approvedPrincipalPaise');
+        doc.approvedPrincipalPaise = dto.approvedPrincipalPaise;
+        doc.undrawnApprovedPrincipalPaise = dto.approvedPrincipalPaise;
+        if (doc.interestType === BorrowingInterestType.FIXED_AMOUNT) {
+          doc.fixedInterestReferencePrincipalPaise = dto.approvedPrincipalPaise;
+        }
+      }
+
+      if (!hasDrawdown && dto.monthlyInterestRateBps !== undefined) {
+        if (doc.interestType !== BorrowingInterestType.PERCENTAGE) {
+          throw new BadRequestException(
+            'monthlyInterestRateBps can only be updated for PERCENTAGE agreements.',
+          );
+        }
+        this.validateInterestConfig(
+          BorrowingInterestType.PERCENTAGE,
+          dto.monthlyInterestRateBps,
+          undefined,
+        );
+        doc.monthlyInterestRateBps = dto.monthlyInterestRateBps;
+      }
+
+      if (!hasDrawdown && dto.originalMonthlyInterestPaise !== undefined) {
+        if (doc.interestType !== BorrowingInterestType.FIXED_AMOUNT) {
+          throw new BadRequestException(
+            'originalMonthlyInterestPaise can only be updated for FIXED_AMOUNT agreements.',
+          );
+        }
+        this.validateInterestConfig(
+          BorrowingInterestType.FIXED_AMOUNT,
+          undefined,
+          dto.originalMonthlyInterestPaise,
+        );
+        doc.originalMonthlyInterestPaise = dto.originalMonthlyInterestPaise;
+      }
+
+      if (dto.interestDueDay !== undefined) {
+        doc.interestDueDay = dto.interestDueDay;
+      }
+
+      if (dto.purpose !== undefined) {
+        doc.purpose = dto.purpose.trim() || null;
+      }
+
+      doc.updatedBy = new Types.ObjectId(actorUserId);
+      doc.borrowingLockVersion += 1;
+      await doc.save({ session });
+
+      await this.auditService.record(
+        {
+          action: AuditAction.BORROWING_UPDATED,
+          entityType: AuditEntityType.BORROWING,
+          entityId: doc._id.toString(),
+          actorUserId,
+          actorRole: UserRole.ADMIN,
+          groupId: doc.borrowingGroupId.toString(),
+          beforeState,
+          afterState: {
+            approvedPrincipalPaise: doc.approvedPrincipalPaise,
+            monthlyInterestRateBps: doc.monthlyInterestRateBps,
+            originalMonthlyInterestPaise: doc.originalMonthlyInterestPaise,
+            interestDueDay: doc.interestDueDay,
+            purpose: doc.purpose,
+            agreementStatus: doc.agreementStatus,
+            editReason: reason,
+          },
+        },
+        session,
+      );
+    });
+
+    return this.findById(id);
+  }
+
   private validateInterestConfig(
     interestType: BorrowingInterestType,
     monthlyInterestRateBps?: number,
@@ -1992,10 +2119,12 @@ export class BorrowingsService {
       }
       if (
         !Number.isSafeInteger(monthlyInterestRateBps) ||
-        monthlyInterestRateBps <= 0 ||
+        monthlyInterestRateBps < 100 ||
         monthlyInterestRateBps > 10000
       ) {
-        throw new BadRequestException('monthlyInterestRateBps must be between 1 and 10000 bps.');
+        throw new BadRequestException(
+          'Monthly interest rate must be between 1% (100 bps) and 100% (10000 bps).',
+        );
       }
       if (originalMonthlyInterestPaise !== undefined && originalMonthlyInterestPaise !== null) {
         throw new BadRequestException(

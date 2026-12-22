@@ -6,6 +6,7 @@ import {
   CollectionItemView,
   CollectionsService,
   CollectionSummaryView,
+  MemberGroupedCollectionView,
 } from '@/modules/collections/collections.service';
 import { CollectionQueryDto } from '@/modules/collections/dto/collection-query.dto';
 import { UserRole } from '@/modules/users/enums/user-role.enum';
@@ -24,6 +25,18 @@ export class CollectionsController {
   @ApiResponse({ status: 200, description: 'Collection obligations retrieved successfully' })
   findAll(@Query() query: CollectionQueryDto): Promise<PaginatedResult<CollectionItemView>> {
     return this.collectionsService.findAll(query);
+  }
+
+  @Get('member-grouped')
+  @ApiOperation({
+    summary:
+      'List collection dues grouped strictly by memberId and groupId (Admin only)',
+  })
+  @ApiResponse({ status: 200, description: 'Member-grouped collections retrieved successfully' })
+  getMemberGrouped(
+    @Query() query: CollectionQueryDto,
+  ): Promise<PaginatedResult<MemberGroupedCollectionView>> {
+    return this.collectionsService.getMemberGrouped(query);
   }
 
   @Get('summary')

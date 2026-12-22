@@ -13,7 +13,9 @@ import { PaginatedResult } from '@/common/interceptors/response.interceptor';
 import { AuthenticatedUser } from '@/common/types/authenticated-user.types';
 import { ApprovePayoutRequestDto } from '@/modules/payout-requests/dto/approve-payout-request.dto';
 import { ConfirmUpdatedPayoutAmountDto } from '@/modules/payout-requests/dto/confirm-updated-payout-amount.dto';
+import { CreateBatchPayoutRequestsDto } from '@/modules/payout-requests/dto/create-batch-payout-requests.dto';
 import { CreatePayoutRequestDto } from '@/modules/payout-requests/dto/create-payout-request.dto';
+import { MemberGroupedEnrollmentsQueryDto } from '@/modules/payout-requests/dto/member-grouped-enrollments-query.dto';
 import {
   AdjustReservationDto,
   CancelPayoutRequestDto,
@@ -25,6 +27,8 @@ import { PayoutRequestQueryDto } from '@/modules/payout-requests/dto/payout-requ
 import { UpdatePayoutPriorityDto } from '@/modules/payout-requests/dto/update-payout-priority.dto';
 import { PayoutRequestsService } from '@/modules/payout-requests/payout-requests.service';
 import {
+  BatchPayoutRequestsResult,
+  MemberGroupedEnrollmentSummaryView,
   PayoutRequestFundAvailabilityView,
   PayoutRequestView,
 } from '@/modules/payout-requests/types/payout-request.types';
@@ -55,6 +59,45 @@ export class PayoutRequestsController {
       message: 'Payout request created successfully',
       data: request,
     };
+  }
+
+  @Post('batch')
+  @Roles(UserRole.ADMIN, UserRole.MEMBER)
+  @ApiHeader({
+    name: 'Idempotency-Key',
+    required: true,
+    description: 'Unique idempotency key (4–128 chars) preventing duplicate batch payout requests',
+  })
+  @ApiOperation({
+    summary: 'Atomically create payout requests for multiple explicitly selected eligible enrollments',
+    description:
+      'Validates ownership, group match, eligibility, and active-request conflicts inside a single MongoDB transaction before creating one independent PayoutRequest per enrollment.',
+  })
+  @ApiResponse({ status: 201, description: 'Batch payout requests created successfully' })
+  @ApiResponse({ status: 409, description: 'Idempotency conflict or ineligible/active enrollment' })
+  async createBatch(
+    @Body() dto: CreateBatchPayoutRequestsDto,
+    @Headers('idempotency-key') idempotencyKey: string | undefined,
+    @CurrentUser() actor: AuthenticatedUser,
+  ): Promise<{ message: string; data: BatchPayoutRequestsResult }> {
+    const result = await this.requestsService.createBatch(dto, idempotencyKey, actor);
+    return {
+      message: 'Batch payout requests created successfully',
+      data: result,
+    };
+  }
+
+  @Get('member-grouped-enrollments')
+  @Roles(UserRole.ADMIN, UserRole.MEMBER)
+  @ApiOperation({
+    summary: 'List enrollments grouped strictly by memberId and groupId with payout eligibility counts',
+  })
+  @ApiResponse({ status: 200, description: 'Member-grouped enrollments retrieved successfully' })
+  getMemberGroupedEnrollments(
+    @Query() query: MemberGroupedEnrollmentsQueryDto,
+    @CurrentUser() actor: AuthenticatedUser,
+  ): Promise<PaginatedResult<MemberGroupedEnrollmentSummaryView>> {
+    return this.requestsService.getMemberGroupedEnrollments(query, actor);
   }
 
   @Get()

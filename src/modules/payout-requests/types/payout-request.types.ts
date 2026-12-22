@@ -69,3 +69,71 @@ export interface PayoutRequestView {
   createdAt: Date;
   updatedAt: Date;
 }
+
+export type PayoutEligibilityIneligibleReason =
+  | 'DISBURSED'
+  | 'ACTIVE_REQUEST'
+  | 'INACTIVE_ENROLLMENT'
+  | 'GROUP_NOT_ACTIVE'
+  | 'BEFORE_START'
+  | 'TERM_ENDED';
+
+export interface MemberGroupedEnrollmentItem {
+  enrollmentId: string;
+  enrollmentCode: string;
+  enrollmentNumber: number;
+  status: string;
+  payoutStatus: string;
+  confirmedPayoutMonth: number | null;
+  confirmedPayoutAmountPaise: number | null;
+  eligible: boolean;
+  ineligibleReason: PayoutEligibilityIneligibleReason | null;
+  activeRequest: {
+    requestId: string;
+    requestCode: string;
+    status: PayoutRequestStatus;
+    currentApplicableGroupMonth: number | null;
+    currentApplicablePayoutPaise: number | null;
+  } | null;
+  currentApplicableGroupMonth: number | null;
+  currentApplicablePayoutPaise: number | null;
+}
+
+export interface MemberGroupedEnrollmentSummaryView {
+  member: {
+    id: string;
+    memberCode: string;
+    name: string;
+    phoneNumber: string;
+  };
+  group: {
+    id: string;
+    groupCode: string;
+    name: string;
+    startMonth: string;
+    durationMonths: number;
+    status: string;
+    type: string;
+    currentMonthIndex: number | null;
+    isBeforeStart: boolean;
+    isTermEnded: boolean;
+  };
+  totalEnrollments: number;
+  eligibleCount: number;
+  activeRequestCount: number;
+  disbursedCount: number;
+  pendingCount: number;
+  approvedCount: number;
+  awaitingFundsCount: number;
+  reservedCount: number;
+  enrollments: MemberGroupedEnrollmentItem[];
+}
+
+export interface BatchPayoutRequestsResult {
+  groupId: string;
+  memberId: string;
+  createdCount: number;
+  totalQuotedAmountPaise: number;
+  requests: PayoutRequestView[];
+}
+

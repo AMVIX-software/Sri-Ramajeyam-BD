@@ -65,11 +65,11 @@ export class CreateBorrowingDto {
 
   @ApiPropertyOptional({
     example: 100,
-    description: 'Monthly interest rate in basis points (1% = 100 bps). Required for PERCENTAGE.',
+    description: 'Monthly interest rate in basis points (1% = 100 bps, max 100% = 10000 bps). Required for PERCENTAGE.',
   })
   @IsOptional()
   @IsInt()
-  @Min(1)
+  @Min(100)
   @Max(10000)
   monthlyInterestRateBps?: number;
 
@@ -133,7 +133,7 @@ export class BorrowingPreviewDto {
   @ApiPropertyOptional({ example: 100 })
   @IsOptional()
   @IsInt()
-  @Min(1)
+  @Min(100)
   @Max(10000)
   monthlyInterestRateBps?: number;
 
@@ -205,6 +205,47 @@ export class RecordBorrowingReceiptDto {
   @IsString()
   @MaxLength(500)
   notes?: string;
+}
+
+export class UpdateBorrowingDto {
+  @ApiPropertyOptional({ example: 12000000, description: 'Updated approved principal in paise (only before any drawdown)' })
+  @IsOptional()
+  @IsInt()
+  @Min(1)
+  approvedPrincipalPaise?: number;
+
+  @ApiPropertyOptional({ example: 150, description: 'Monthly interest rate in bps (100 = 1%, 10000 = 100%)' })
+  @IsOptional()
+  @IsInt()
+  @Min(100)
+  @Max(10000)
+  monthlyInterestRateBps?: number;
+
+  @ApiPropertyOptional({ example: 150000, description: 'Fixed monthly interest in paise (only for FIXED_AMOUNT before drawdown)' })
+  @IsOptional()
+  @IsInt()
+  @Min(0)
+  originalMonthlyInterestPaise?: number;
+
+  @ApiPropertyOptional({ example: 5, description: 'Interest due day of month (1-28)' })
+  @IsOptional()
+  @IsInt()
+  @Min(1)
+  @Max(28)
+  interestDueDay?: number;
+
+  @ApiPropertyOptional({ example: 'Updated repayment notes / purpose' })
+  @IsOptional()
+  @IsString()
+  @MaxLength(500)
+  purpose?: string;
+
+  @ApiProperty({ example: 'Updated agreed interest rate before first drawdown' })
+  @IsString()
+  @IsNotEmpty()
+  @MinLength(3)
+  @MaxLength(500)
+  editReason!: string;
 }
 
 export class BorrowingActionReasonDto {

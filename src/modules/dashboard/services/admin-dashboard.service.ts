@@ -247,7 +247,7 @@ export class AdminDashboardService {
     @InjectModel(FundChitExpense.name)
     private readonly fcExpenseModel: Model<FundChitExpenseDocument>,
     @Optional() private readonly snapshotService?: DashboardSnapshotService,
-  ) {}
+  ) { }
 
   /**
    * Consolidated single-request Admin Dashboard snapshot.
@@ -608,9 +608,9 @@ export class AdminDashboardService {
     const currentMonthYm = todayIst.slice(0, 7);
     const { groupIds } = preResolved ?? (await this.foundation.resolveMatchingGroupIds(query));
 
-    const warnings: string[] = [
-      'Chart of accounts uses provisional operational cash-clearing classifications; CASH_BANK combines cash and bank into one ledger account.',
-    ];
+    // const warnings: string[] = [
+    //   'Chart of accounts uses provisional operational cash-clearing classifications; CASH_BANK combines cash and bank into one ledger account.',
+    // ];
 
     const openingCutoff = window.fromDate ? addIsoDays(window.fromDate, -1) : null;
     const isHistoricalCutoff = window.asOfDate < todayIst;
@@ -635,17 +635,20 @@ export class AdminDashboardService {
       fcPenaltiesSum,
       fcAgreementsSum,
       borrowingsSum,
+      approvedBorrowingFacilitySum,
+      receivedBorrowingPrincipalSum,
+      undrawnApprovedBorrowingSum,
       borrowingDuesSum,
       regMaturitiesSum,
       fcSettlementsSum,
     ] = await Promise.all([
       openingCutoff
         ? this.foundation.aggregateLedgerAsOf({
-            asOfDate: openingCutoff,
-            groupIds,
-            termId: query.termId,
-            excludeInterGroupEliminations: !query.groupId,
-          })
+          asOfDate: openingCutoff,
+          groupIds,
+          termId: query.termId,
+          excludeInterGroupEliminations: !query.groupId,
+        })
         : Promise.resolve(null),
       this.foundation.aggregateLedgerAsOf({
         fromDate: window.fromDate,
@@ -662,26 +665,26 @@ export class AdminDashboardService {
       }),
       useLiveReserved
         ? this.aggregateSum(
-            this.reservationModel,
-            { groupId: { $in: groupIds }, status: FundReservationStatus.ACTIVE },
-            '$reservedAmountPaise',
-          )
+          this.reservationModel,
+          { groupId: { $in: groupIds }, status: FundReservationStatus.ACTIVE },
+          '$reservedAmountPaise',
+        )
         : Promise.resolve(0),
       useLiveReserved
         ? Promise.resolve([])
         : this.reservationModel
-            .find(
-              { groupId: { $in: groupIds } },
-              {
-                reservedAmountPaise: 1,
-                reservedAt: 1,
-                releasedAt: 1,
-                consumedAt: 1,
-                lastAdjustedAt: 1,
-              },
-            )
-            .lean()
-            .exec(),
+          .find(
+            { groupId: { $in: groupIds } },
+            {
+              reservedAmountPaise: 1,
+              reservedAt: 1,
+              releasedAt: 1,
+              consumedAt: 1,
+              lastAdjustedAt: 1,
+            },
+          )
+          .lean()
+          .exec(),
       this.aggregateSum(
         this.paymentModel,
         { groupId: { $in: groupIds }, paymentDate: todayIst, status: PaymentStatus.CONFIRMED },
@@ -754,51 +757,93 @@ export class AdminDashboardService {
       isHistoricalCutoff
         ? Promise.resolve(0)
         : this.aggregateSum(
-            this.fcAgreementModel,
-            { groupId: { $in: groupIds } },
-            '$outstandingPrincipalPaise',
-          ),
+          this.fcAgreementModel,
+          { groupId: { $in: groupIds } },
+          '$outstandingPrincipalPaise',
+        ),
       isHistoricalCutoff
         ? Promise.resolve(0)
         : this.aggregateSum(
-            this.borrowingModel,
-            {
-              borrowingGroupId: { $in: groupIds },
-              sourceType: BorrowingSourceType.EXTERNAL,
-              agreementStatus: { $ne: BorrowingAgreementStatus.CANCELLED },
-            },
-            '$outstandingPrincipalPaise',
-          ),
+          this.borrowingModel,
+          {
+            borrowingGroupId: { $in: groupIds },
+            sourceType: BorrowingSourceType.EXTERNAL,
+            agreementStatus: { $ne: BorrowingAgreementStatus.CANCELLED },
+          },
+          '$outstandingPrincipalPaise',
+        ),
       isHistoricalCutoff
         ? Promise.resolve(0)
         : this.aggregateSum(
-            this.borrowingInterestDueModel,
-            {
-              borrowingGroupId: { $in: groupIds },
-              sourceType: BorrowingSourceType.EXTERNAL,
+          this.borrowingModel,
+          {
+            borrowingGroupId: { $in: groupIds },
+            sourceType: BorrowingSourceType.EXTERNAL,
+            agreementStatus: {
+              $in: [
+                BorrowingAgreementStatus.APPROVED,
+                BorrowingAgreementStatus.ACTIVE,
+                BorrowingAgreementStatus.CLOSED,
+              ],
             },
-            '$interestOutstandingPaise',
-          ),
+          },
+          '$approvedPrincipalPaise',
+        ),
       isHistoricalCutoff
         ? Promise.resolve(0)
         : this.aggregateSum(
-            this.maturityModel,
-            {
-              groupId: { $in: groupIds },
-              disbursementStatus: { $ne: MaturityDisbursementStatus.DISBURSED },
-            },
-            '$grossEntitlementPaise',
-          ),
+          this.borrowingModel,
+          {
+            borrowingGroupId: { $in: groupIds },
+            sourceType: BorrowingSourceType.EXTERNAL,
+            agreementStatus: { $ne: BorrowingAgreementStatus.CANCELLED },
+          },
+          '$totalReceivedPrincipalPaise',
+        ),
       isHistoricalCutoff
         ? Promise.resolve(0)
         : this.aggregateSum(
-            this.fcSettlementModel,
-            {
-              groupId: { $in: groupIds },
-              settlementStatus: { $ne: FundChitSettlementStatus.SETTLED },
+          this.borrowingModel,
+          {
+            borrowingGroupId: { $in: groupIds },
+            sourceType: BorrowingSourceType.EXTERNAL,
+            drawdownClosed: { $ne: true },
+            agreementStatus: {
+              $in: [BorrowingAgreementStatus.APPROVED, BorrowingAgreementStatus.ACTIVE],
             },
-            '$pendingSettlementPaise',
-          ),
+          },
+          '$undrawnApprovedPrincipalPaise',
+        ),
+      isHistoricalCutoff
+        ? Promise.resolve(0)
+        : this.aggregateSum(
+          this.borrowingInterestDueModel,
+          {
+            borrowingGroupId: { $in: groupIds },
+            sourceType: BorrowingSourceType.EXTERNAL,
+          },
+          '$interestOutstandingPaise',
+        ),
+      isHistoricalCutoff
+        ? Promise.resolve(0)
+        : this.aggregateSum(
+          this.maturityModel,
+          {
+            groupId: { $in: groupIds },
+            disbursementStatus: { $ne: MaturityDisbursementStatus.DISBURSED },
+          },
+          '$grossEntitlementPaise',
+        ),
+      isHistoricalCutoff
+        ? Promise.resolve(0)
+        : this.aggregateSum(
+          this.fcSettlementModel,
+          {
+            groupId: { $in: groupIds },
+            settlementStatus: { $ne: FundChitSettlementStatus.SETTLED },
+          },
+          '$pendingSettlementPaise',
+        ),
     ]);
 
     const openingCashBalancePaise = openingLedger
@@ -811,11 +856,11 @@ export class AdminDashboardService {
     if (!useLiveReserved) {
       const cutoffEnd = new Date(`${window.asOfDate}T23:59:59.999+05:30`);
       const hadAdjustments = historicalReservations.some((r) => r.lastAdjustedAt !== null);
-      if (hadAdjustments) {
-        warnings.push(
-          `Historical reserved funds as of ${window.asOfDate} reflect latest adjusted reservation amounts because historical reservation adjustment deltas are not separately journaled.`,
-        );
-      }
+      // if (hadAdjustments) {
+      //   warnings.push(
+      //     `Historical reserved funds as of ${window.asOfDate} reflect latest adjusted reservation amounts because historical reservation adjustment deltas are not separately journaled.`,
+      //   );
+      // }
       reservedFundsPaise = historicalReservations
         .filter(
           (r) =>
@@ -894,12 +939,12 @@ export class AdminDashboardService {
 
     const outstandingMemberFundPrincipalPaise = isHistoricalCutoff
       ? (closingLedger.byAccount.get(AccountCode.MEMBER_FUND_PRINCIPAL_RECEIVABLE)
-          ?.netDebitMinusCreditPaise ?? 0)
+        ?.netDebitMinusCreditPaise ?? 0)
       : fcAgreementsSum;
 
     const outstandingExternalBorrowingPrincipalPaise = isHistoricalCutoff
       ? (closingLedger.byAccount.get(AccountCode.EXTERNAL_BORROWING_LIABILITY)
-          ?.netCreditMinusDebitPaise ?? 0)
+        ?.netCreditMinusDebitPaise ?? 0)
       : borrowingsSum;
 
     const outstandingBorrowingInterestPaise = isHistoricalCutoff
@@ -908,7 +953,7 @@ export class AdminDashboardService {
 
     const pendingMaturityLiabilitiesPaise = isHistoricalCutoff
       ? (closingLedger.byAccount.get(AccountCode.MEMBER_MATURITY_SETTLEMENT_PAYABLE)
-          ?.netCreditMinusDebitPaise ?? 0)
+        ?.netCreditMinusDebitPaise ?? 0)
       : regMaturitiesSum + fcSettlementsSum;
 
     const summary = {
@@ -950,6 +995,9 @@ export class AdminDashboardService {
         outstandingMemberDuesPaise,
         outstandingMemberFundPrincipalPaise,
         outstandingExternalBorrowingPrincipalPaise,
+        approvedExternalBorrowingFacilityPaise: approvedBorrowingFacilitySum,
+        receivedExternalBorrowingPrincipalPaise: receivedBorrowingPrincipalSum,
+        undrawnApprovedExternalBorrowingPaise: undrawnApprovedBorrowingSum,
         outstandingBorrowingInterestPaise,
         pendingMaturityLiabilitiesPaise,
       },
@@ -976,7 +1024,7 @@ export class AdminDashboardService {
       },
       summary,
       data: [summary],
-      warnings,
+      // warnings,
     });
   }
 
@@ -1599,6 +1647,16 @@ export class AdminDashboardService {
     const overdueInterestPaise = dues
       .filter((d) => d.interestOutstandingPaise > 0 && todayIst > d.dueDate)
       .reduce((s, d) => s + d.interestOutstandingPaise, 0);
+    const approvedFacilityPaise = borrowings.reduce(
+      (s, b) =>
+        s +
+        (b.agreementStatus === BorrowingAgreementStatus.APPROVED ||
+          b.agreementStatus === BorrowingAgreementStatus.ACTIVE ||
+          b.agreementStatus === BorrowingAgreementStatus.CLOSED
+          ? b.approvedPrincipalPaise
+          : 0),
+      0,
+    );
     const undrawnApprovedPrincipalPaise = borrowings.reduce(
       (s, b) => s + (b.drawdownClosed ? 0 : b.undrawnApprovedPrincipalPaise),
       0,
@@ -1606,6 +1664,7 @@ export class AdminDashboardService {
 
     const summary = {
       agreementCount: borrowings.length,
+      approvedFacilityPaise,
       externalPrincipalReceivedPaise,
       principalRepaidPaise,
       outstandingPrincipalPaise,

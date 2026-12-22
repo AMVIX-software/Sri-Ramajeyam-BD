@@ -1,4 +1,4 @@
-import { Body, Controller, Get, Headers, Param, Post, Query } from '@nestjs/common';
+import { Body, Controller, Get, Headers, Param, Patch, Post, Query } from '@nestjs/common';
 import {
   ApiBearerAuth,
   ApiHeader,
@@ -21,6 +21,7 @@ import {
   BorrowingStatementQueryDto,
   CreateBorrowingDto,
   RecordBorrowingReceiptDto,
+  UpdateBorrowingDto,
 } from '@/modules/borrowings/dto/borrowing.dto';
 import {
   BorrowingDetailsView,
@@ -87,6 +88,24 @@ export class BorrowingsController {
     const borrowing = await this.borrowingsService.findById(id);
     return {
       message: 'Borrowing agreement retrieved successfully',
+      data: borrowing,
+    };
+  }
+
+  @Patch(':id')
+  @ApiOperation({
+    summary: 'Edit permitted borrowing agreement fields with audit history (Admin only)',
+  })
+  @ApiParam({ name: 'id', description: 'MongoDB ObjectId of borrowing agreement' })
+  @ApiResponse({ status: 200, description: 'Borrowing agreement updated successfully' })
+  async update(
+    @Param('id') id: string,
+    @Body() dto: UpdateBorrowingDto,
+    @CurrentUser() actor: AuthenticatedUser,
+  ): Promise<{ message: string; data: BorrowingDetailsView }> {
+    const borrowing = await this.borrowingsService.update(id, dto, actor.userId);
+    return {
+      message: 'Borrowing agreement updated successfully',
       data: borrowing,
     };
   }

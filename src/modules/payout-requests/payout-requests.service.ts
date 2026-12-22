@@ -16,7 +16,7 @@ import {
   generateNextFormattedCode,
 } from '@/common/schemas/counter.schema';
 import { BusinessClockService } from '@/common/services/business-clock.service';
-import { assertValidObjectId, isMongoDuplicateKeyError } from '@/common/utils/mongo-error.util';
+import { assertValidObjectId, escapeRegex, isMongoDuplicateKeyError } from '@/common/utils/mongo-error.util';
 import { buildPaginationMeta, normalizePagination } from '@/common/utils/pagination.util';
 import { runInTransaction } from '@/common/utils/transaction.util';
 import { AuditService } from '@/modules/audit/audit.service';
@@ -49,7 +49,9 @@ import {
 } from '@/modules/payments/schemas/payment-idempotency.schema';
 import { ApprovePayoutRequestDto } from '@/modules/payout-requests/dto/approve-payout-request.dto';
 import { ConfirmUpdatedPayoutAmountDto } from '@/modules/payout-requests/dto/confirm-updated-payout-amount.dto';
+import { CreateBatchPayoutRequestsDto } from '@/modules/payout-requests/dto/create-batch-payout-requests.dto';
 import { CreatePayoutRequestDto } from '@/modules/payout-requests/dto/create-payout-request.dto';
+import { MemberGroupedEnrollmentsQueryDto } from '@/modules/payout-requests/dto/member-grouped-enrollments-query.dto';
 import {
   AdjustReservationDto,
   CancelPayoutRequestDto,
@@ -69,6 +71,10 @@ import {
   PayoutRequestDocument,
 } from '@/modules/payout-requests/schemas/payout-request.schema';
 import {
+  BatchPayoutRequestsResult,
+  MemberGroupedEnrollmentItem,
+  MemberGroupedEnrollmentSummaryView,
+  PayoutEligibilityIneligibleReason,
   PayoutRequestFundAvailabilityView,
   PayoutRequestView,
 } from '@/modules/payout-requests/types/payout-request.types';
@@ -256,6 +262,643 @@ export class PayoutRequestsService {
     });
 
     return this.buildRequestView(createdDoc, actor.role);
+  }
+
+  /**
+   * Returns enrollments grouped strictly by (memberId, groupId) — never by name or phone.
+   * Server-side search, pagination, and authorization enforced; zero N+1 queries.
+   */
+  async getMemberGroupedEnrollments(
+    query: MemberGroupedEnrollmentsQueryDto,
+    actor: { userId: string; role: UserRole },
+  ): Promise<PaginatedResult<MemberGroupedEnrollmentSummaryView>> {
+    const { page, limit, skip } = normalizePagination(query.page, query.limit);
+    const enrollmentMatch: FilterQuery<EnrollmentDocument> = {
+      status: EnrollmentStatus.ACTIVE,
+    };
+
+    if (query.groupId) {
+      enrollmentMatch.groupId = assertValidObjectId(query.groupId, 'group ID');
+    }
+
+    if (actor.role === UserRole.MEMBER) {
+      const ownMember = await this.memberModel
+        .findOne({ userId: new Types.ObjectId(actor.userId) })
+        .exec();
+      if (!ownMember) {
+        return {
+          items: [],
+          meta: buildPaginationMeta(page, limit, 0),
+          message: 'Member-grouped enrollments retrieved successfully',
+        };
+      }
+      enrollmentMatch.memberId = ownMember._id;
+    } else if (query.memberId) {
+      enrollmentMatch.memberId = assertValidObjectId(query.memberId, 'member ID');
+    }
+
+    // Restrict to FIXED_CHIT groups (optionally filtered by search on groupCode/name)
+    const groupFilter: FilterQuery<GroupDocument> = {
+      type: GroupType.FIXED_CHIT,
+    };
+    if (query.groupId) {
+      groupFilter._id = enrollmentMatch.groupId;
+    }
+
+    if (query.search && query.search.trim().length > 0) {
+      const pattern = new RegExp(escapeRegex(query.search.trim()), 'i');
+      const [matchingMembers, matchingGroups] = await Promise.all([
+        this.memberModel
+          .find(
+            {
+              $or: [{ name: pattern }, { memberCode: pattern }, { phoneNumber: pattern }],
+              ...(actor.role === UserRole.MEMBER && enrollmentMatch.memberId
+                ? { _id: enrollmentMatch.memberId }
+                : {}),
+            },
+            { _id: 1 },
+          )
+          .exec(),
+        this.groupModel
+          .find(
+            {
+              type: GroupType.FIXED_CHIT,
+              $or: [{ groupCode: pattern }, { name: pattern }],
+              ...(query.groupId ? { _id: enrollmentMatch.groupId } : {}),
+            },
+            { _id: 1 },
+          )
+          .exec(),
+      ]);
+
+      const orConditions: FilterQuery<EnrollmentDocument>[] = [];
+      if (matchingMembers.length > 0) {
+        orConditions.push({ memberId: { $in: matchingMembers.map((m) => m._id) } });
+      }
+      if (matchingGroups.length > 0) {
+        orConditions.push({ groupId: { $in: matchingGroups.map((g) => g._id) } });
+      }
+      if (orConditions.length === 0) {
+        return {
+          items: [],
+          meta: buildPaginationMeta(page, limit, 0),
+          message: 'Member-grouped enrollments retrieved successfully',
+        };
+      }
+      enrollmentMatch.$and = [...(enrollmentMatch.$and ?? []), { $or: orConditions }];
+    }
+
+    const fixedGroups = await this.groupModel.find(groupFilter, { _id: 1 }).exec();
+    const fixedGroupIds = fixedGroups.map((g) => g._id);
+    if (fixedGroupIds.length === 0) {
+      return {
+        items: [],
+        meta: buildPaginationMeta(page, limit, 0),
+        message: 'Member-grouped enrollments retrieved successfully',
+      };
+    }
+
+    if (enrollmentMatch.groupId) {
+      const targetIdStr = String(enrollmentMatch.groupId);
+      if (!fixedGroupIds.some((id) => id.toString() === targetIdStr)) {
+        return {
+          items: [],
+          meta: buildPaginationMeta(page, limit, 0),
+          message: 'Member-grouped enrollments retrieved successfully',
+        };
+      }
+    } else {
+      enrollmentMatch.groupId = { $in: fixedGroupIds };
+    }
+
+    const pipeline: any[] = [
+      { $match: enrollmentMatch },
+      { $sort: { enrollmentNumber: 1, _id: 1 } },
+      {
+        $group: {
+          _id: { memberId: '$memberId', groupId: '$groupId' },
+          enrollmentIds: { $push: '$_id' },
+          totalEnrollments: { $sum: 1 },
+        },
+      },
+      {
+        $lookup: {
+          from: 'members',
+          localField: '_id.memberId',
+          foreignField: '_id',
+          as: 'memberDoc',
+        },
+      },
+      { $unwind: '$memberDoc' },
+      {
+        $lookup: {
+          from: 'groups',
+          localField: '_id.groupId',
+          foreignField: '_id',
+          as: 'groupDoc',
+        },
+      },
+      { $unwind: '$groupDoc' },
+    ];
+
+    if (query.eligibleOnly) {
+      pipeline.push(
+        {
+          $lookup: {
+            from: 'enrollments',
+            localField: 'enrollmentIds',
+            foreignField: '_id',
+            as: 'enrollmentDocs',
+          },
+        },
+        {
+          $lookup: {
+            from: 'payout_requests',
+            let: { enrIds: '$enrollmentIds' },
+            pipeline: [
+              {
+                $match: {
+                  $expr: {
+                    $and: [
+                      { $in: ['$enrollmentId', '$$enrIds'] },
+                      { $in: ['$status', ACTIVE_PAYOUT_REQUEST_STATUSES] },
+                    ],
+                  },
+                },
+              },
+              { $project: { enrollmentId: 1 } },
+            ],
+            as: 'activeReqDocs',
+          },
+        },
+        {
+          $addFields: {
+            eligibleEnrollmentCount: {
+              $size: {
+                $filter: {
+                  input: '$enrollmentDocs',
+                  as: 'enr',
+                  cond: {
+                    $and: [
+                      { $eq: ['$$enr.status', EnrollmentStatus.ACTIVE] },
+                      { $ne: ['$$enr.payoutStatus', EnrollmentPayoutStatus.RECEIVED] },
+                      { $eq: [{ $ifNull: ['$$enr.confirmedPayoutMonth', null] }, null] },
+                      {
+                        $not: {
+                          $in: [
+                            '$$enr._id',
+                            { $map: { input: '$activeReqDocs', as: 'ar', in: '$$ar.enrollmentId' } },
+                          ],
+                        },
+                      },
+                    ],
+                  },
+                },
+              },
+            },
+          },
+        },
+        { $match: { eligibleEnrollmentCount: { $gt: 0 } } },
+      );
+    }
+
+    pipeline.push(
+      { $sort: { 'memberDoc.name': 1, 'memberDoc.memberCode': 1, 'groupDoc.groupCode': 1 } },
+      {
+        $facet: {
+          rows: [{ $skip: skip }, { $limit: limit }],
+          totalCount: [{ $count: 'count' }],
+        },
+      },
+    );
+
+    const [facetResult] = await this.enrollmentModel.aggregate<{
+      rows: Array<{
+        _id: { memberId: Types.ObjectId; groupId: Types.ObjectId };
+        enrollmentIds: Types.ObjectId[];
+        totalEnrollments: number;
+        memberDoc: MemberDocument;
+        groupDoc: GroupDocument;
+      }>;
+      totalCount: Array<{ count: number }>;
+    }>(pipeline).exec();
+
+    const rows = facetResult?.rows ?? [];
+    const total = facetResult?.totalCount?.[0]?.count ?? 0;
+    if (rows.length === 0) {
+      return {
+        items: [],
+        meta: buildPaginationMeta(page, limit, total),
+        message: 'Member-grouped enrollments retrieved successfully',
+      };
+    }
+
+    const pageEnrollmentIds = rows.flatMap((r) => r.enrollmentIds);
+    const [enrollmentDocs, activeRequestDocs] = await Promise.all([
+      this.enrollmentModel
+        .find({ _id: { $in: pageEnrollmentIds } })
+        .sort({ enrollmentNumber: 1, _id: 1 })
+        .exec(),
+      this.requestModel
+        .find({
+          enrollmentId: { $in: pageEnrollmentIds },
+          status: { $in: ACTIVE_PAYOUT_REQUEST_STATUSES },
+        })
+        .exec(),
+    ]);
+
+    const enrollmentById = new Map(enrollmentDocs.map((e) => [e._id.toString(), e]));
+    const activeRequestByEnrollmentId = new Map(
+      activeRequestDocs.map((r) => [r.enrollmentId.toString(), r]),
+    );
+
+    const items: MemberGroupedEnrollmentSummaryView[] = rows.map((row) => {
+      const group = row.groupDoc;
+      const member = row.memberDoc;
+      const termState = this.clock.resolveGroupTermState(group.startMonth, group.durationMonths);
+      const isGroupActive = group.status === GroupStatus.ACTIVE;
+      const applicableMonth =
+        isGroupActive && !termState.isBeforeStart && !termState.isTermEnded
+          ? Math.min(group.durationMonths, Math.max(1, termState.calendarMonthIndex))
+          : null;
+
+      let applicablePayoutPaise: number | null = null;
+      if (
+        applicableMonth !== null &&
+        group.initialPayoutPaise !== null &&
+        group.baseContributionPaise !== null &&
+        group.monthlyInterestPaise !== null
+      ) {
+        applicablePayoutPaise = calculatePayoutAmount(
+          this.extractFixedConfig(group),
+          applicableMonth,
+        );
+      }
+
+      let eligibleCount = 0;
+      let activeRequestCount = 0;
+      let disbursedCount = 0;
+      let pendingCount = 0;
+      let approvedCount = 0;
+      let awaitingFundsCount = 0;
+      let reservedCount = 0;
+
+      const enrollments: MemberGroupedEnrollmentItem[] = [];
+      for (const enrId of row.enrollmentIds) {
+        const enr = enrollmentById.get(enrId.toString());
+        if (!enr) continue;
+        const activeReq = activeRequestByEnrollmentId.get(enr._id.toString()) ?? null;
+
+        let ineligibleReason: PayoutEligibilityIneligibleReason | null = null;
+        if (enr.status !== EnrollmentStatus.ACTIVE) {
+          ineligibleReason = 'INACTIVE_ENROLLMENT';
+        } else if (
+          enr.payoutStatus === EnrollmentPayoutStatus.RECEIVED ||
+          enr.confirmedPayoutMonth !== null
+        ) {
+          ineligibleReason = 'DISBURSED';
+          disbursedCount += 1;
+        } else if (activeReq) {
+          ineligibleReason = 'ACTIVE_REQUEST';
+          activeRequestCount += 1;
+          if (activeReq.status === PayoutRequestStatus.PENDING) pendingCount += 1;
+          else if (activeReq.status === PayoutRequestStatus.APPROVED) approvedCount += 1;
+          else if (activeReq.status === PayoutRequestStatus.AWAITING_FUNDS) awaitingFundsCount += 1;
+          else if (activeReq.status === PayoutRequestStatus.RESERVED) reservedCount += 1;
+        } else if (!isGroupActive) {
+          ineligibleReason = 'GROUP_NOT_ACTIVE';
+        } else if (termState.isBeforeStart) {
+          ineligibleReason = 'BEFORE_START';
+        } else if (termState.isTermEnded) {
+          ineligibleReason = 'TERM_ENDED';
+        } else {
+          eligibleCount += 1;
+        }
+
+        enrollments.push({
+          enrollmentId: enr._id.toString(),
+          enrollmentCode: enr.enrollmentCode,
+          enrollmentNumber: enr.enrollmentNumber,
+          status: enr.status,
+          payoutStatus: enr.payoutStatus,
+          confirmedPayoutMonth: enr.confirmedPayoutMonth ?? null,
+          confirmedPayoutAmountPaise: enr.confirmedPayoutAmountPaise ?? null,
+          eligible: ineligibleReason === null,
+          ineligibleReason,
+          activeRequest: activeReq
+            ? {
+                requestId: activeReq._id.toString(),
+                requestCode: activeReq.requestCode,
+                status: activeReq.status,
+                currentApplicableGroupMonth: applicableMonth,
+                currentApplicablePayoutPaise: applicablePayoutPaise,
+              }
+            : null,
+          currentApplicableGroupMonth: applicableMonth,
+          currentApplicablePayoutPaise: applicablePayoutPaise,
+        });
+      }
+
+      return {
+        member: {
+          id: member._id.toString(),
+          memberCode: member.memberCode,
+          name: member.name,
+          phoneNumber: member.phoneNumber,
+        },
+        group: {
+          id: group._id.toString(),
+          groupCode: group.groupCode,
+          name: group.name,
+          startMonth: group.startMonth,
+          durationMonths: group.durationMonths,
+          status: group.status,
+          type: group.type,
+          currentMonthIndex: termState.isBeforeStart ? null : termState.calendarMonthIndex,
+          isBeforeStart: termState.isBeforeStart,
+          isTermEnded: termState.isTermEnded,
+        },
+        totalEnrollments: enrollments.length,
+        eligibleCount,
+        activeRequestCount,
+        disbursedCount,
+        pendingCount,
+        approvedCount,
+        awaitingFundsCount,
+        reservedCount,
+        enrollments,
+      };
+    });
+
+    return {
+      items,
+      meta: buildPaginationMeta(page, limit, total),
+      message: 'Member-grouped enrollments retrieved successfully',
+    };
+  }
+
+  /**
+   * Atomically creates ONE independent PayoutRequest document per explicitly selected eligible enrollment.
+   * Uses MongoDB transaction + PaymentIdempotency store so any invalid enrollment rolls back the entire batch.
+   */
+  async createBatch(
+    dto: CreateBatchPayoutRequestsDto,
+    rawIdempotencyKey: string | undefined,
+    actor: { userId: string; role: UserRole },
+  ): Promise<BatchPayoutRequestsResult> {
+    const idempotencyKey = this.requireIdempotencyKey(rawIdempotencyKey);
+    const groupObjectId = assertValidObjectId(dto.groupId, 'group ID');
+    const memberObjectId = assertValidObjectId(dto.memberId, 'member ID');
+
+    const normalizedIds = dto.enrollmentIds.map((id) => id.trim());
+    const uniqueIds = Array.from(new Set(normalizedIds));
+    if (uniqueIds.length !== normalizedIds.length) {
+      throw new BadRequestException('Duplicate enrollment IDs are not allowed in a batch request.');
+    }
+    const enrollmentObjectIds = uniqueIds.map((id) => assertValidObjectId(id, 'enrollment ID'));
+    const operationKey = `PAYOUT_REQUEST_BATCH:${idempotencyKey}`;
+    const sortedIds = [...uniqueIds].sort();
+    const requestNotes = dto.requestNotes ? dto.requestNotes.trim() : null;
+    const requestHash = this.computeHash({
+      groupId: groupObjectId.toString(),
+      memberId: memberObjectId.toString(),
+      enrollmentIds: sortedIds,
+      requestNotes,
+      actorUserId: actor.userId,
+    });
+
+    const loadBatchResult = async (requestIds: string[]): Promise<BatchPayoutRequestsResult> => {
+      const docs = await this.requestModel
+        .find({ _id: { $in: requestIds.map((id) => new Types.ObjectId(id)) } })
+        .sort({ requestedAt: 1, _id: 1 })
+        .exec();
+      const views = await Promise.all(docs.map((doc) => this.buildRequestView(doc, actor.role)));
+      const totalQuotedAmountPaise = views.reduce(
+        (sum, v) => sum + v.originalQuotedAmountPaise,
+        0,
+      );
+      return {
+        groupId: groupObjectId.toString(),
+        memberId: memberObjectId.toString(),
+        createdCount: views.length,
+        totalQuotedAmountPaise,
+        requests: views,
+      };
+    };
+
+    try {
+      const createdRequestIds = await runInTransaction(this.connection, async (session) => {
+        const existingIdem = await this.idempotencyModel
+          .findOne({ operationKey }, null, { session })
+          .exec();
+        if (existingIdem) {
+          if (existingIdem.requestHash !== requestHash) {
+            throw new ConflictException(
+              'Idempotency-Key was already used with a different batch payout request payload.',
+            );
+          }
+          return (existingIdem.responseSnapshot.requestIds as string[]) ?? [];
+        }
+
+        const [member, group] = await Promise.all([
+          this.memberModel.findById(memberObjectId, null, { session }).exec(),
+          this.groupModel.findById(groupObjectId, null, { session }).exec(),
+        ]);
+
+        if (!member || member.status !== MemberStatus.ACTIVE) {
+          throw new BadRequestException('Selected member is missing or inactive.');
+        }
+
+        if (actor.role === UserRole.MEMBER) {
+          const ownMember = await this.memberModel
+            .findOne({ userId: new Types.ObjectId(actor.userId) }, null, { session })
+            .exec();
+          if (!ownMember || !ownMember._id.equals(member._id)) {
+            throw new ForbiddenException(
+              'Members may only create payout requests for their own enrollments.',
+            );
+          }
+        }
+
+        if (!group) {
+          throw new NotFoundException('Group not found.');
+        }
+        if (group.type !== GroupType.FIXED_CHIT || group.status !== GroupStatus.ACTIVE) {
+          throw new BadRequestException(
+            'Payout requests are supported only for ACTIVE FIXED_CHIT groups.',
+          );
+        }
+
+        const termState = this.clock.resolveGroupTermState(group.startMonth, group.durationMonths);
+        if (termState.isBeforeStart) {
+          throw new BadRequestException(
+            `Group "${group.groupCode}" has not started yet (starts ${group.startMonth}).`,
+          );
+        }
+        if (termState.isTermEnded) {
+          throw new BadRequestException(
+            `Group "${group.groupCode}" term has ended. Use the Maturity Settlement workflow instead.`,
+          );
+        }
+
+        const enrollments = await this.enrollmentModel
+          .find({ _id: { $in: enrollmentObjectIds } }, null, { session })
+          .sort({ enrollmentNumber: 1, _id: 1 })
+          .exec();
+
+        if (enrollments.length !== enrollmentObjectIds.length) {
+          const foundSet = new Set(enrollments.map((e) => e._id.toString()));
+          const missing = uniqueIds.filter((id) => !foundSet.has(id));
+          throw new NotFoundException(`One or more enrollments were not found: ${missing.join(', ')}`);
+        }
+
+        // Validate ownership, group match, status, and disbursed status for EVERY enrollment before creating any request
+        for (const enrollment of enrollments) {
+          if (!enrollment.memberId.equals(member._id)) {
+            throw new ForbiddenException(
+              `Enrollment ${enrollment.enrollmentCode} does not belong to member ${member.memberCode}.`,
+            );
+          }
+          if (!enrollment.groupId.equals(group._id)) {
+            throw new BadRequestException(
+              `Enrollment ${enrollment.enrollmentCode} does not belong to group ${group.groupCode}.`,
+            );
+          }
+          if (enrollment.status !== EnrollmentStatus.ACTIVE) {
+            throw new BadRequestException(
+              `Only ACTIVE enrollments can request a payout (${enrollment.enrollmentCode} is ${enrollment.status}).`,
+            );
+          }
+          if (
+            enrollment.payoutStatus === EnrollmentPayoutStatus.RECEIVED ||
+            enrollment.confirmedPayoutMonth !== null
+          ) {
+            throw new ConflictException(
+              `Enrollment ${enrollment.enrollmentCode} has already received a payout.`,
+            );
+          }
+        }
+
+        const existingActive = await this.requestModel
+          .find(
+            {
+              enrollmentId: { $in: enrollmentObjectIds },
+              status: { $in: ACTIVE_PAYOUT_REQUEST_STATUSES },
+            },
+            null,
+            { session },
+          )
+          .exec();
+
+        if (existingActive.length > 0) {
+          const conflictingCodes = existingActive
+            .map((req) => req.requestCode)
+            .join(', ');
+          throw new ConflictException(
+            `One or more selected enrollments already have active payout requests: ${conflictingCodes}.`,
+          );
+        }
+
+        const quotedPayoutAmountPaise = calculatePayoutAmount(
+          this.extractFixedConfig(group),
+          termState.calendarMonthIndex,
+        );
+        const now = this.clock.getNow();
+        const actorObjectId = new Types.ObjectId(actor.userId);
+        const createdIds: string[] = [];
+
+        for (const enrollment of enrollments) {
+          const requestCode = await generateNextFormattedCode(
+            this.counterModel,
+            'PAYOUT_REQUEST',
+            'PRQ',
+            session,
+          );
+
+          const [created] = await this.requestModel.create(
+            [
+              {
+                requestCode,
+                enrollmentId: enrollment._id,
+                memberId: member._id,
+                groupId: group._id,
+                requestedBy: actorObjectId,
+                requestedAt: now,
+                requestedGroupMonth: termState.calendarMonthIndex,
+                quotedPayoutAmountPaise,
+                quoteCalculationVersion: group.calculationVersion,
+                status: PayoutRequestStatus.PENDING,
+                requestNotes,
+              },
+            ],
+            { session },
+          );
+
+          if (!created) {
+            throw new Error(`Failed to create payout request for enrollment ${enrollment.enrollmentCode}.`);
+          }
+
+          await this.auditService.record(
+            {
+              action: AuditAction.PAYOUT_REQUEST_CREATED,
+              entityType: AuditEntityType.PAYOUT_REQUEST,
+              entityId: created._id.toString(),
+              actorUserId: actor.userId,
+              actorRole: actor.role,
+              groupId: group._id.toString(),
+              afterState: {
+                requestCode,
+                enrollmentCode: enrollment.enrollmentCode,
+                requestedGroupMonth: termState.calendarMonthIndex,
+                quotedPayoutAmountPaise,
+                batchSize: enrollments.length,
+              },
+            },
+            session,
+          );
+
+          createdIds.push(created._id.toString());
+        }
+
+        await this.idempotencyModel.create(
+          [
+            {
+              operationKey,
+              requestHash,
+              responseSnapshot: {
+                requestIds: createdIds,
+                groupId: group._id.toString(),
+                memberId: member._id.toString(),
+                createdCount: createdIds.length,
+                totalQuotedAmountPaise: quotedPayoutAmountPaise * createdIds.length,
+              },
+            },
+          ],
+          { session },
+        );
+
+        return createdIds;
+      });
+
+      return loadBatchResult(createdRequestIds);
+    } catch (error: unknown) {
+      if (isMongoDuplicateKeyError(error)) {
+        const persisted = await this.idempotencyModel.findOne({ operationKey }).exec();
+        if (persisted) {
+          if (persisted.requestHash !== requestHash) {
+            throw new ConflictException(
+              'Idempotency-Key was already used with a different batch payout request payload.',
+            );
+          }
+          const cachedIds = (persisted.responseSnapshot.requestIds as string[]) ?? [];
+          return loadBatchResult(cachedIds);
+        }
+        throw new ConflictException(
+          'Duplicate active payout request detected. No requests were created.',
+        );
+      }
+      throw error;
+    }
   }
 
   async findAll(
